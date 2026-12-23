@@ -9,6 +9,8 @@ export interface LocalAddress {
 
 interface JamSyncNetworkNativeModule {
   getLocalAddressesAsync(): Promise<LocalAddress[]>;
+  bindToWifiAsync?(): Promise<boolean>;
+  unbindNetworkAsync?(): Promise<void>;
 }
 
 const EXCLUDED_INTERFACE = /^(lo|rmnet|ccmni|tun)/i;
@@ -21,6 +23,10 @@ export function isUsableIpv4(value: string | null | undefined): value is string 
   if (parts.length !== 4) return false;
   if (parts.some((part) => !/^\d{1,3}$/.test(part) || Number(part) > 255)) return false;
   return !value.startsWith('127.') && !value.startsWith('169.254.');
+}
+
+export function isHotspotInterfaceName(name: string): boolean {
+  return HOTSPOT_INTERFACE.test(name);
 }
 
 function interfaceRank(name: string): number {
@@ -86,4 +92,37 @@ export async function getHostIpAddressAsync(): Promise<string | null> {
   const addresses = await getLocalIpv4AddressesAsync();
   if (addresses[0]) return addresses[0];
   return pickHostAddress(await collectLocalAddresses());
+}
+
+/**
+ * Android only: bind this process's HTTP/WS traffic to the Wi-Fi network used
+ * to reach the host, so a phone with mobile data on does not send guest
+ * traffic over cellular. Never binds when this phone is sharing a hotspot.
+ * Returns true when a Wi-Fi binding is active.
+ */
+export async function bindGuestTrafficToWifiAsync(): Promise<boolean> {
+  if (Platform.OS !== 'android') return false;
+  try {
+    const native = requireOptionalNativeModule<JamSyncNetworkNativeModule>('JamSyncNetwork');
+    if (!native?.bindToWifiAsync) return false;
+    const candidates = (await native.getLocalAddressesAsync?.()) ?? [];
+    if (candidates.some((item) => isHotspotInterfaceName(item.interfaceName))) {
+      await native.unbindNetworkAsync?.();
+      return false;
+    }
+    return await native.bindToWifiAsync();
+  } catch {
+    return false;
+  }
+}
+
+/** Release any guest-session Wi-Fi binding and return to the system default. */
+export async function releaseGuestTrafficBindingAsync(): Promise<void> {
+  if (Platform.OS !== 'android') return;
+  try {
+    const native = requireOptionalNativeModule<JamSyncNetworkNativeModule>('JamSyncNetwork');
+    await native?.unbindNetworkAsync?.();
+  } catch {
+    // Ignore teardown races.
+  }
 }

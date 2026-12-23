@@ -25,6 +25,7 @@ import {
 import { attachLockScreen, detachLockScreen } from '@/lib/audio';
 import { getDisplayName, recordJoin, type StoredTrack } from '@/lib/db';
 import { ensureTrackDownloaded, getOrCreateGuestId } from '@/lib/library';
+import { bindGuestTrafficToWifiAsync, releaseGuestTrafficBindingAsync } from '@/lib/localIp';
 import { trackEndpoint } from '@/lib/track';
 
 export type GuestPhase =
@@ -623,6 +624,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
           setPhase('ended');
           setReconnecting(false);
           clearSessionTimers();
+          void releaseGuestTrafficBindingAsync();
           try {
             player.pause();
           } catch {
@@ -643,6 +645,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
             setPhase('error');
             setReconnecting(false);
             clearSessionTimers();
+            void releaseGuestTrafficBindingAsync();
           } else {
             setError(message.message);
           }
@@ -669,6 +672,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         setReconnecting(false);
         setPhase('error');
         setError('Lost the connection to the host. They may have ended the session.');
+        void releaseGuestTrafficBindingAsync();
         return;
       }
       reconnectAttemptRef.current = attempt + 1;
@@ -782,6 +786,10 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         setError(null);
       }
       try {
+        // On Android, pin guest traffic to Wi-Fi instead of letting the OS
+        // prefer mobile data while the host hotspot has no internet.
+        await bindGuestTrafficToWifiAsync();
+        if (gen !== connGenRef.current || endedRef.current) return;
         const info = await fetchSession();
         if (gen !== connGenRef.current || endedRef.current) return;
         if (routeSessionId && info.id !== routeSessionId) {
@@ -886,6 +894,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
       mountedRef.current = false;
       endedRef.current = true;
       clearSessionTimers();
+      void releaseGuestTrafficBindingAsync();
       if (tickTimerRef.current) {
         clearInterval(tickTimerRef.current);
         tickTimerRef.current = null;
@@ -962,6 +971,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     endedRef.current = true;
     fatalRef.current = true;
     clearSessionTimers();
+    void releaseGuestTrafficBindingAsync();
     send({ v: PROTOCOL_VERSION, type: 'leave' });
     const ws = wsRef.current;
     wsRef.current = null;

@@ -1,5 +1,9 @@
 package expo.modules.jamsyncnetwork
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.net.Inet4Address
@@ -11,11 +15,82 @@ import java.net.NetworkInterface
  * Android hotspot is mobile data (or missing), not the hotspot interface.
  */
 class JamSyncNetworkModule : Module() {
+  private var boundNetwork: Network? = null
+
   override fun definition() = ModuleDefinition {
     Name("JamSyncNetwork")
 
     AsyncFunction("getLocalAddressesAsync") {
       listLocalAddresses()
+    }
+
+    AsyncFunction("bindToWifiAsync") {
+      bindProcessToWifi()
+    }
+
+    AsyncFunction("unbindNetworkAsync") {
+      unbindProcessNetwork()
+    }
+  }
+
+  private fun connectivityManager(): ConnectivityManager? {
+    return try {
+      appContext.reactContext?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  /**
+   * Pins this process's sockets to the Wi-Fi network that reaches a host
+   * hotspot, instead of letting Android prefer mobile data. If there is no
+   * suitable Wi-Fi network (for example when this phone is the hotspot owner),
+   * any previous binding is released so local routes keep working.
+   */
+  private fun bindProcessToWifi(): Boolean {
+    val manager = connectivityManager() ?: return false
+    val networks = try {
+      manager.allNetworks
+    } catch (_: Exception) {
+      emptyArray()
+    }
+    val candidates = networks.filter { network ->
+      try {
+        val capabilities = manager.getNetworkCapabilities(network) ?: return@filter false
+        if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return@filter false
+        if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@filter false
+        val properties = manager.getLinkProperties(network) ?: return@filter false
+        properties.linkAddresses.any { it.address is Inet4Address && !it.address.isLoopbackAddress }
+      } catch (_: Exception) {
+        false
+      }
+    }
+    if (candidates.isEmpty()) {
+      unbindProcessNetwork()
+      return false
+    }
+    val active = try {
+      manager.activeNetwork
+    } catch (_: Exception) {
+      null
+    }
+    val chosen = candidates.firstOrNull { it == active } ?: candidates.first()
+    return try {
+      val bound = manager.bindProcessToNetwork(chosen)
+      if (bound) boundNetwork = chosen else boundNetwork = null
+      bound
+    } catch (_: Exception) {
+      boundNetwork = null
+      false
+    }
+  }
+
+  private fun unbindProcessNetwork() {
+    boundNetwork = null
+    try {
+      connectivityManager()?.bindProcessToNetwork(null)
+    } catch (_: Exception) {
+      // Ignore teardown or permission races.
     }
   }
 
