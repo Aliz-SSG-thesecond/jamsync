@@ -7,7 +7,7 @@ Goal: two phones, one song, same beat, in about a minute. No accounts, no intern
 - Two physical phones (iOS or Android) on the **same Wi-Fi network** — or one phone sharing a hotspot.
 - A development build of JamSync installed on both. Expo Go will **not** work: JamSync uses native modules (TCP sockets, mDNS, audio session, SQLite) that Expo Go does not include.
 
-## Build the app once
+## Install the development build once (then fast JS loop)
 
 ```bash
 npm install
@@ -18,11 +18,28 @@ npx expo run:ios --device      # Mac + Xcode
 npx expo run:android --device  # Android Studio + SDK
 ```
 
-After the first native build, JS-only changes reload with:
+That first native run installs the JamSync development build on the phone. From then on, JS-only changes use the fast loop without rebuilding or reinstalling:
 
 ```bash
-npm run start                  # expo start --dev-client
+cd apps/mobile
+npm start                      # expo start --dev-client; open the installed app and reload on save
 ```
+
+Only rerun `npx expo run:android --device` / `npx expo run:ios --device` when native dependencies, `app.json`, or native code change.
+
+## Quick Android test APK
+
+To install a local test APK quickly on a modern arm64 phone, build only the arm64 ABI:
+
+```bash
+cd apps/mobile
+npx expo prebuild --platform android --clean --no-install
+cd android
+./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a
+# or: ./gradlew assembleDebug -PreactNativeArchitectures=arm64-v8a
+```
+
+Use this flag only for quick local testing; leave it off (or use EAS / the release workflow) when building a universal APK that must install on every phone.
 
 ## Host a session (phone A)
 
@@ -41,7 +58,7 @@ npm run start                  # expo start --dev-client
 
 ## Good to know
 
-- **`@jamsync/core` tests:** `npm test` runs 42+ Vitest tests, including the 5-guest latency/jitter simulation.
+- **`@jamsync/core` tests:** `npm test` runs 51 Vitest tests, including the 5-guest latency/jitter simulation.
 - **Sessions are ephemeral.** Ending or leaving the host screen stops the server and tells every guest.
 - **Audio is LAN-only and unencrypted** by design. Use it on networks you trust.
 - **Gym Wi-Fi blocking device-to-device traffic?** See [GYM-NETWORKS.md](./GYM-NETWORKS.md).

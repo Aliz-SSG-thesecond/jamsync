@@ -20,7 +20,7 @@ One phone creates a hotspot, the other joins it, and the two phones are on a pri
 - **iOS:** Settings → Personal Hotspot. iOS cannot be asked to start a hotspot from an app, so the user must enable it manually.
 - **Turn mobile data off on the hotspot phone** if you do not want the guest to reach the internet through it.
 
-> **Gotcha:** the phone that *provides* the hotspot often cannot see itself as a client of its own network. Make the **other** phone the host and let the hotspot phone join.
+> **Gotcha:** if the phone that provides the hotspot does not appear to nearby discovery, make the **other** phone the host and let the hotspot phone join — or use the QR code / shown `ip:port`, which work either way on Android.
 
 ## Battery and data
 

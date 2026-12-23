@@ -99,6 +99,17 @@ npm run start        # expo start --dev-client
 
 `npx expo-doctor` and `npx expo export --platform ios --no-bytecode` are useful sanity checks without native toolchains.
 
+### Fast edit loop (install the development build once)
+
+The first native build installs the JamSync development build on the phone. After that, JS/TS changes do **not** need a native rebuild:
+
+```bash
+cd apps/mobile
+npm start            # expo start --dev-client; open the installed app and just edit/reload
+```
+
+The installed dev build connects to Metro, so save-to-reload works normally. Re-run `npx expo run:android --device` / `npx expo run:ios --device` (or an EAS build) only when native dependencies, `app.json`, or native code change.
+
 ### Release builds
 
 `apps/mobile/eas.json` holds the EAS profiles. Before using EAS, log in and initialize the project once (this adds `extra.eas.projectId` to `app.json`):
@@ -120,6 +131,20 @@ cd android
 ./gradlew assembleRelease
 # -> app/build/outputs/apk/release/app-release.apk
 ```
+
+#### Faster local test APK
+
+Modern physical Android phones are arm64. For quick on-device testing, build only that ABI instead of compiling every architecture:
+
+```bash
+cd apps/mobile
+npx expo prebuild --platform android --clean --no-install
+cd android
+./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a
+# or for a debug test build: ./gradlew assembleDebug -PreactNativeArchitectures=arm64-v8a
+```
+
+That flag is for local testing speed only; an arm64-only APK will not install on 32-bit or x86 emulators. Omit it (or use the release workflow / EAS profile) to produce the universal release APK for sharing.
 
 The `withAndroidReleaseSigning` config plugin switches release builds to a real keystore when these environment variables are set; otherwise it falls back to the debug key so test APKs remain installable:
 
@@ -151,7 +176,7 @@ Pushing a `v*` or `jamsync-v*` tag runs `.github/workflows/release.yml`, which b
 
 - **Same Wi-Fi, no client isolation.** Many guest networks and some routers block device-to-device traffic; if nearby discovery never shows the host, the QR code or manual address still works as long as direct LAN packets are allowed.
 - **iOS Local Network permission** (`NSLocalNetworkUsageDescription`, `NSBonjourServices: ["_jamsync._tcp"]`) is requested the first time a device hosts, discovers or connects. If it was denied, enable it in Settings → Privacy & Security → Local Network.
-- **Android hotspot.** When there is no Wi-Fi, one phone can share a hotspot and the other joins it. The hotspot phone cannot always see itself as a client, so the *other* phone should host and the hotspot phone should join. The host screen always shows the address to type; `getIpAddressAsync` supplies the LAN IP.
+- **Android hotspot.** When there is no Wi-Fi, one phone can share a hotspot and the other joins it. Either phone can host on Android: JamSync reads the hotspot interface's LAN address when hosting (`modules/jamsync-network`) and pins guest traffic to that Wi-Fi so mobile data does not steal the connection. If mDNS is blocked, scan the QR code or type the `ip:port` shown on the host screen.
 - **Cleartext HTTP.** Because JamSync serves audio over plain HTTP/WS on the LAN, `app.json` enables `NSAllowsArbitraryLoads`/`NSAllowsLocalNetworking` on iOS and `usesCleartextTraffic` via `expo-build-properties` on Android. This is deliberate for a local-network-only app; do not repurpose this config for internet traffic.
 - **Discovery blocked?** Discovery uses multicast DNS. Some networks block multicast; QR/manual entry remains available. Discovery failures are non-fatal and surfaced as hints.
 - **Background audio.** `expo-audio` is configured with `shouldPlayInBackground` and a lock-screen now-playing panel; iOS has `UIBackgroundModes: ["audio"]` and Android gets the media playback foreground service from the `expo-audio` config plugin. When a guest returns to the foreground it forces a fresh clock burst and hard seek. When the host app is backgrounded, the host player keeps playing; guests resync when they return or reconnect.
@@ -188,7 +213,7 @@ See [`packages/core/README.md`](packages/core/README.md) for API details.
 
 ## Verification status
 
-- `@jamsync/core`: 46 Vitest tests pass (including the 5-guest latency/jitter simulation — p95 drift 35ms with 0 steady-state seeks); strict typecheck and build pass; `dist/` smoke-tested with both `require()` and ESM `import`.
+- `@jamsync/core`: 51 Vitest tests pass (including the 5-guest latency/jitter simulation — p95 drift 35ms with 0 steady-state seeks); strict typecheck and build pass; `dist/` smoke-tested with both `require()` and ESM `import`.
 - `@jamsync/mobile`: strict TypeScript passes; `expo lint` passes with 0 errors (remaining warnings are intentional ref/engine effects in `useGuestSession.ts`); JS export bundles successfully. Android release builds are automated in `.github/workflows/release.yml`; native iOS builds and on-device runtime behavior (TCP sockets, mDNS, audio-session interaction) still need to be verified on physical devices.
 
 ## More docs
