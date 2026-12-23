@@ -1,0 +1,221 @@
+# JamSync
+
+**Same track. Same beat.** JamSync lets a host phone play a song from its own library and have friends on the same Wi-Fi hear it at the same moment — no internet, no account, no cloud.
+
+One phone hosts: it runs a tiny HTTP + WebSocket server on the LAN. Guests discover it with mDNS/Bonjour or scan a QR code, download the audio file over Wi-Fi, play it through their own native audio stack, and keep themselves lined up with the host over a lightweight control channel.
+
+This repository is an npm-workspaces monorepo:
+
+| Workspace | Package | What it is |
+| --- | --- | --- |
+| `packages/core` | `@jamsync/core` | Transport-agnostic wire protocol, clock estimation, sync algorithm and host anchor. No React Native dependencies; publishable to npm. |
+| `apps/mobile` | `@jamsync/mobile` | Expo (iOS + Android) dev-client app: UI, native audio, SQLite library, embedded HTTP/WS server, mDNS discovery, QR scanning. |
+
+## What works
+
+- **Host mode** — embedded LAN HTTP + WebSocket server on the phone, mDNS/Bonjour advertisement, QR code and shareable `jamsync://` invite links, live guest list, optional queue, guest suggestions (only accepted if the host owns the same file).
+- **Guest mode** — automatic nearby discovery, QR scan, manual `host:port` entry, recent-room rejoin, resumable-style progress download, local playback, clock sync, live sync status.
+- **Sync** — host is always authoritative; guests estimate the host's clock from a burst of pings and correct drift with the rules below. Seeks are never performed in the final two seconds of a track.
+- **Local library** — files are imported into app storage, SHA-256 fingerprinted (the hash is the track id), stored in SQLite with editable title/artist, and never uploaded anywhere except directly to guests in a session.
+- **Ephemeral sessions** — ending or leaving the host screen broadcasts `session_end`, so every guest stops with a clear "The host left the session" message. Display names only; no accounts.
+
+Non-goals for v1: remote/internet sessions, accounts, cloud storage, recommendations, video, Telegram, a web app, DRM.
+
+## How it works
+
+```
+ Host phone                                     Guest phone
+┌──────────────────────────┐   mDNS _jamsync._tcp   ┌──────────────────────────┐
+│ JamSyncServer (TCP)      │◄───────────────────────│ discoverSessions()       │
+│  GET /session            │                        │                          │
+│  GET /track/:id (audio)  │─────── audio ─────────►│ expo-file-system         │
+│  GET /ws  (WS upgrade)   │                        │ SQLite library           │
+│                          │◄── hello / ping / ...──│                          │
+│  HostPlayback (anchor)   │─── welcome/state/...──►│ ClockSynchronizer        │
+│  expo-audio (speaker)    │                        │ SyncController           │
+│                          │                        │ expo-audio (speaker)     │
+└──────────────────────────┘                        └──────────────────────────┘
+```
+
+- **Audio never travels over the control channel.** The WebSocket only carries small JSON messages. The guest downloads the file once over HTTP, then plays its local copy.
+- **Host anchor.** `HostPlayback` stores the authoritative position as an anchor `{ trackId, positionMs, rate, epochMs }`. Whenever the position is needed it computes `positionMs + (now - epochMs) * rate`. Pauses, seeks and track changes simply reset the anchor. The host broadcasts a fresh anchor on play, pause, seek, track change, resync and when it returns to the foreground.
+- **Clock estimation.** The guest sends a burst of 8 pings ~130 ms apart. The host echoes `t1` (receive) and `t2` (send). From `t0..t3` the guest computes RTT and offset `((t1+t2)/2 - (t0+t3)/2)`. The estimator uses the median offset and discards outliers beyond 3.5× MAD; four good samples make the offset usable. An ongoing single ping every 12 s refreshes it quietly.
+- **Every wire message is validated** with `zod` on both sides and carries `v: 1`. Unknown versions, malformed JSON, unknown types and extra invalid fields are rejected.
+
+### Sync policy (`@jamsync/core/src/sync.ts`)
+
+The guest ticks once per second using its own native player position; between ticks the native audio clock does the work.
+
+| Condition | Action |
+| --- | --- |
+| Drift < 40 ms | Nothing. |
+| 40–250 ms | Temporary rate nudge of ±0.03× (played to the guest only), restored when drift drops below 15 ms or after 7 s. |
+| Drift > 250 ms | Hard seek to the host's extrapolated position. |
+| Playback start, host pause/play, host seek, track change | Hard seek to the new anchor. |
+| App foreground, network change, WebSocket reconnect, manual resync | Fresh ping burst, then hard seek. |
+| Within final 2 s of the track | Never seek; let the track finish. |
+
+The host is authoritative. Guests never send transport commands back.
+
+### Wire protocol (`@jamsync/core/src/protocol.ts`)
+
+Client → host: `hello`, `ping`, `resync`, `suggest`, `leave`.
+Host → client: `welcome`, `pong`, `state`, `queue`, `guests`, `suggest_ack`, `session_end`, `error`.
+HTTP: `GET /health`, `GET /session`, `GET /track/:id` (supports `Range`), `GET /` (tiny info page).
+
+Join payloads (QR / links) are validated by `parseJoinPayload`, which accepts JSON `{ v: 1, host, port, sessionId, name?, token? }`, `jamsync://host:port?session=...&token=...&name=...` and `http://host:port/?session=...`. The `GET /session` response is validated against `sessionDescriptorSchema` on the guest before it is trusted.
+
+> The session token is a convenience nonce to avoid joining a stale room, not a security boundary. JamSync assumes a trusted local network. Audio is served unencrypted over the LAN by design.
+
+## Getting started
+
+Requirements: Node 20+ (tested on Node 24), npm 10+, JDK 17, Xcode for iOS and/or Android Studio + SDK for Android. You need physical devices to try host/guest together; simulators cannot form a real LAN pair.
+
+```bash
+npm install
+npm run test         # @jamsync/core unit tests (Vitest)
+npm run typecheck    # core + mobile TypeScript, strict mode
+```
+
+### Run the mobile app (development build)
+
+JamSync uses native modules that are not part of Expo Go (`react-native-tcp-socket`, `react-native-zeroconf`, `expo-audio`, `expo-camera`, `expo-sqlite`, …), so it requires a development build / prebuild:
+
+```bash
+cd apps/mobile
+
+# One-time native project generation (ios/ and android/ are gitignored)
+npx expo prebuild
+
+# iOS (Mac + Xcode)
+npx expo run:ios --device
+
+# Android (Android Studio / SDK installed)
+npx expo run:android --device
+
+# Then, for JS-only reloads during development
+npm run start        # expo start --dev-client
+```
+
+`npx expo-doctor` and `npx expo export --platform ios --no-bytecode` are useful sanity checks without native toolchains.
+
+### Release builds
+
+`apps/mobile/eas.json` holds the EAS profiles. Before using EAS, log in and initialize the project once (this adds `extra.eas.projectId` to `app.json`):
+
+```bash
+cd apps/mobile
+npx eas-cli login
+npx eas-cli init
+npx eas-cli build --platform android --profile preview    # internal APK
+npx eas-cli build --platform ios --profile preview        # requires Apple Developer signing
+```
+
+For a local Android release APK (debug-signed unless a real keystore is configured), use JDK 17 and install the SDK components required by React Native 0.88 / Expo 58 (`platforms;android-37.0`, `build-tools;37.0.0`, `build-tools;36.0.0`, `cmake;3.22.1`, `ndk;27.1.12297006`), then run:
+
+```bash
+cd apps/mobile
+npx expo prebuild --platform android --clean --no-install
+cd android
+./gradlew assembleRelease
+# -> app/build/outputs/apk/release/app-release.apk
+```
+
+The `withAndroidReleaseSigning` config plugin switches release builds to a real keystore when these environment variables are set; otherwise it falls back to the debug key so test APKs remain installable:
+
+```bash
+export JAMSYNC_ANDROID_KEYSTORE=/absolute/path/to/release.keystore
+export JAMSYNC_ANDROID_KEYSTORE_PASSWORD=...
+export JAMSYNC_ANDROID_KEY_ALIAS=...
+export JAMSYNC_ANDROID_KEY_PASSWORD=...
+```
+
+To create a keystore (keep it out of git):
+
+```bash
+keytool -genkeypair -v -keystore release.keystore -alias jamsync \
+  -keyalg RSA -keysize 2048 -validity 10000
+base64 -w0 release.keystore   # repository secret: ANDROID_KEYSTORE_BASE64
+```
+
+Pushing a `v*` or `jamsync-v*` tag runs `.github/workflows/release.yml`, which builds the signed APK when the repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` are present (otherwise it produces a debug-signed test APK) and attaches it plus a SHA-256 checksum to a GitHub Release.
+
+### Try it with two phones
+
+1. Put both phones on the same Wi-Fi network (or see hotspot notes below).
+2. On phone A: **Library → Import audio → pick a song → tap it → Go live**.
+3. On phone B: **Join a friend**. The room should appear from mDNS within a second or two. Otherwise tap the QR icon on phone B and scan phone A's QR code (top-right of the Live session screen), or enter the shown `ip:port` manually.
+4. Phone B downloads the file, aligns its clock, then follows phone A. Press play on phone A; both speakers should be in step. Pause, seek and queue changes propagate instantly.
+
+## Networking notes
+
+- **Same Wi-Fi, no client isolation.** Many guest networks and some routers block device-to-device traffic; if nearby discovery never shows the host, the QR code or manual address still works as long as direct LAN packets are allowed.
+- **iOS Local Network permission** (`NSLocalNetworkUsageDescription`, `NSBonjourServices: ["_jamsync._tcp"]`) is requested the first time a device hosts, discovers or connects. If it was denied, enable it in Settings → Privacy & Security → Local Network.
+- **Android hotspot.** When there is no Wi-Fi, one phone can share a hotspot and the other joins it. The hotspot phone cannot always see itself as a client, so the *other* phone should host and the hotspot phone should join. The host screen always shows the address to type; `getIpAddressAsync` supplies the LAN IP.
+- **Cleartext HTTP.** Because JamSync serves audio over plain HTTP/WS on the LAN, `app.json` enables `NSAllowsArbitraryLoads`/`NSAllowsLocalNetworking` on iOS and `usesCleartextTraffic` via `expo-build-properties` on Android. This is deliberate for a local-network-only app; do not repurpose this config for internet traffic.
+- **Discovery blocked?** Discovery uses multicast DNS. Some networks block multicast; QR/manual entry remains available. Discovery failures are non-fatal and surfaced as hints.
+- **Background audio.** `expo-audio` is configured with `shouldPlayInBackground` and a lock-screen now-playing panel; iOS has `UIBackgroundModes: ["audio"]` and Android gets the media playback foreground service from the `expo-audio` config plugin. When a guest returns to the foreground it forces a fresh clock burst and hard seek. When the host app is backgrounded, the host player keeps playing; guests resync when they return or reconnect.
+- **Sessions are LAN-only and ephemeral.** Closing or ending the host session stops the server and disconnects guests.
+
+## Publishing `@jamsync/core`
+
+`@jamsync/core` is designed to be reused by other playback apps. It has only one runtime dependency (`zod`) and no React Native imports.
+
+```bash
+cd packages/core
+npm run typecheck
+npm test
+npm run build          # tsc -> dist/ (CommonJS + .d.ts, importable from both require() and ESM import)
+npm pack --dry-run     # inspect the tarball: dist, src, README.md
+npm publish --access public
+```
+
+Consumer usage (React Native/Metro resolves the `react-native` source condition; Node resolves `dist/`):
+
+```ts
+import {
+  HostPlayback,
+  ClockSynchronizer,
+  SyncController,
+  parseClientMessage,
+  parseServerMessage,
+  encodeMessage,
+  PROTOCOL_VERSION,
+} from '@jamsync/core';
+```
+
+See [`packages/core/README.md`](packages/core/README.md) for API details.
+
+## Verification status
+
+- `@jamsync/core`: 46 Vitest tests pass (including the 5-guest latency/jitter simulation — p95 drift 35ms with 0 steady-state seeks); strict typecheck and build pass; `dist/` smoke-tested with both `require()` and ESM `import`.
+- `@jamsync/mobile`: strict TypeScript passes; `expo lint` passes with 0 errors (remaining warnings are intentional ref/engine effects in `useGuestSession.ts`); JS export bundles successfully. Android release builds are automated in `.github/workflows/release.yml`; native iOS builds and on-device runtime behavior (TCP sockets, mDNS, audio-session interaction) still need to be verified on physical devices.
+
+## More docs
+
+- [Quickstart](./docs/QUICKSTART.md) — two phones in about a minute.
+- [Gym and public Wi-Fi networks](./docs/GYM-NETWORKS.md) — client isolation, multicast, hotspot fallback.
+- [Background audio](./docs/BACKGROUND-AUDIO.md) — what survives a locked screen and how to test it.
+
+## Project layout
+
+```
+packages/core/
+  src/protocol.ts     zod wire schemas, join payload parsing
+  src/clock.ts        sample math + median/MAD offset estimation
+  src/sync.ts         thresholds, drift planner, SyncController
+  src/host.ts         HostPlayback anchor, queue, formatters, ids
+  test/               protocol, clock, sync, host tests
+apps/mobile/
+  app.json            permissions, ATS/cleartext, plugins, background modes
+  src/app/            Expo Router screens (home, library, host, join, guest, scan, settings)
+  src/components/     design system components (artwork, waveform, radar, buttons, ...)
+  src/lib/server/     WebSocket framing + embedded HTTP/WS server
+  src/lib/            SQLite, files/hashing, library, mDNS discovery, audio session
+  src/state/          app provider, host engine hook, guest engine hook
+  src/theme/          colors, type, spacing
+```
+
+## License
+
+MIT — see [LICENSE](./LICENSE).

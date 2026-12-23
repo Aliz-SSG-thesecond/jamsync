@@ -1,0 +1,17 @@
+{
+  "name": "jamsync",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "test": "npm run test -w @jamsync/core",
+    "typecheck": "npm run typecheck -w @jamsync/core && npm run typecheck -w @jamsync/mobile",
+    "lint": "npm run lint -w @jamsync/mobile"
+  },
+  "devDependencies": {
+    "typescript": "~6.0.3"
+  }
+}

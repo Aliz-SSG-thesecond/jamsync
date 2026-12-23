@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  core:
+    name: core (test, typecheck, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run typecheck -w @jamsync/core
+      - run: npm run build -w @jamsync/core
+      - name: dist smoke test (CJS + ESM)
+        run: |
+          node -e "const c = require('./packages/core/dist/index.js'); if (!c.SyncController) process.exit(1)"
+          node --input-type=module -e "import * as c from './packages/core/dist/index.js'; if (!c.ClockSynchronizer) process.exit(1)"
+
+  mobile:
+    name: mobile (typecheck, lint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck -w @jamsync/mobile
+      - run: npm run lint -w @jamsync/mobile
