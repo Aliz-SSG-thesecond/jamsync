@@ -690,7 +690,7 @@ const styles = StyleSheet.create({
   },
   liveText: {
     fontFamily: fonts.bold,
-    fontSize: 10,
+    fontSize: 11,
     letterSpacing: 1.1,
     color: colors.lime,
   },
@@ -701,7 +701,7 @@ const styles = StyleSheet.create({
   },
   liveNetwork: {
     fontFamily: fonts.mono,
-    fontSize: 10,
+    fontSize: 11,
     color: colors.muted,
   },
   noIpNotice: {
@@ -907,7 +907,7 @@ const styles = StyleSheet.create({
   },
   queueIndex: {
     fontFamily: fonts.mono,
-    fontSize: 10,
+    fontSize: 11,
     color: colors.faint,
     width: 18,
     textAlign: 'center',

@@ -41,7 +41,7 @@ export function Artwork({ color, title, size, radiusSize = 24, label, style }: A
       <View style={[styles.sheen, { width: size * 0.8, height: size * 0.5, borderRadius: size }]} />
       <View style={styles.copy}>
         <Text
-          style={[styles.kicker, { fontSize: Math.max(8, size * 0.045) }]}
+          style={[styles.kicker, { fontSize: Math.max(11, size * 0.045) }]}
           numberOfLines={1}
         >
           {label ?? 'JAMSYNC'}

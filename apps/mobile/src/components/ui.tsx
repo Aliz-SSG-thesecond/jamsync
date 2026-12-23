@@ -108,7 +108,7 @@ export function Avatar({
         justifyContent: 'center',
       }}
     >
-      <Text style={{ fontFamily: fonts.black, fontSize: size * 0.36, color: colors.ink }}>
+      <Text style={{ fontFamily: fonts.black, fontSize: Math.max(11, size * 0.36), color: colors.ink }}>
         {initials || '?'}
       </Text>
     </View>

@@ -382,7 +382,7 @@ const styles = StyleSheet.create({
   radarKicker: {
     ...type.label,
     color: colors.lime,
-    fontSize: 10,
+    fontSize: 11,
   },
   radarTitle: {
     ...type.h2,
@@ -418,7 +418,7 @@ const styles = StyleSheet.create({
   },
   tipLabel: {
     fontFamily: fonts.bold,
-    fontSize: 9,
+    fontSize: 11,
     letterSpacing: 1,
     color: colors.amber,
   },
@@ -436,7 +436,7 @@ const styles = StyleSheet.create({
   },
   tipCountText: {
     fontFamily: fonts.mono,
-    fontSize: 10,
+    fontSize: 11,
     color: colors.muted,
   },
   discoveryError: {

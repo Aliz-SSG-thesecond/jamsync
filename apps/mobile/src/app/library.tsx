@@ -287,7 +287,7 @@ const styles = StyleSheet.create({
   },
   trackMeta: {
     fontFamily: fonts.mono,
-    fontSize: 10,
+    fontSize: 11,
     color: colors.faint,
   },
   downloadedTag: {
@@ -297,7 +297,7 @@ const styles = StyleSheet.create({
   },
   downloadedText: {
     fontFamily: fonts.bold,
-    fontSize: 8,
+    fontSize: 11,
     letterSpacing: 0.7,
     color: colors.blue,
   },

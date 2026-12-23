@@ -86,7 +86,7 @@ const styles = StyleSheet.create({
   },
   caption: {
     fontFamily: fonts.mono,
-    fontSize: 9,
+    fontSize: 11,
     letterSpacing: 1.2,
     color: colors.faint,
     textTransform: 'uppercase',

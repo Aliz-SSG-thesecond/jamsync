@@ -871,7 +871,7 @@ const styles = StyleSheet.create({
   },
   syncDrift: {
     fontFamily: fonts.mono,
-    fontSize: 10,
+    fontSize: 11,
     color: colors.muted,
     marginLeft: 2,
   },
@@ -1020,7 +1020,7 @@ const styles = StyleSheet.create({
   },
   queueIndex: {
     fontFamily: fonts.mono,
-    fontSize: 10,
+    fontSize: 11,
     color: colors.faint,
     width: 18,
     textAlign: 'center',
