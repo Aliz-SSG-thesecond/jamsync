@@ -69,7 +69,7 @@ export default function JoinScreen() {
   const tips = useMemo(
     () => [
       'Both phones need to be on the same Wi-Fi network.',
-      'Guest Wi-Fi often blocks devices from seeing each other. A hotspot works best.',
+      'No Wi-Fi? Share a hotspot from one phone and join it on the other. Either phone can host.',
       'If the room never appears, scan the host’s QR code instead.',
     ],
     [],
