@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { HostPlayback, formatBytes, formatTime, formatTimeLong } from '../src/host';
+import { HostPlayback, formatBytes, formatTime, formatTimeLong, reconcileHostPlayer } from '../src/host';
 import type { Track } from '../src/protocol';
 
 const track: Track = {
@@ -62,6 +62,67 @@ describe('HostPlayback', () => {
     playback.addToQueue(track);
     playback.addToQueue(track);
     expect(playback.currentQueue).toHaveLength(0);
+  });
+});
+
+describe('reconcileHostPlayer', () => {
+  const base = {
+    playerPlaying: false,
+    didJustFinish: false,
+    playerLoaded: true,
+    currentTimeMs: 180_000,
+    hostPlaying: true,
+    hostPositionMs: 180_000,
+    hasNext: true,
+    finishHandled: false,
+    recentlyCommanded: false,
+  };
+
+  it('advances to the queue when the track finishes', () => {
+    expect(
+      reconcileHostPlayer({ ...base, didJustFinish: true, hasNext: true }),
+    ).toEqual({ type: 'next' });
+  });
+
+  it('stops when the finished track has no queued next track', () => {
+    expect(
+      reconcileHostPlayer({ ...base, didJustFinish: true, hasNext: false }),
+    ).toEqual({ type: 'stop' });
+  });
+
+  it('pauses when the lock screen pauses playback', () => {
+    expect(
+      reconcileHostPlayer({
+        ...base,
+        playerPlaying: false,
+        hostPlaying: true,
+        didJustFinish: false,
+        currentTimeMs: 42_000,
+        hostPositionMs: 42_000,
+      }),
+    ).toEqual({ type: 'pause' });
+  });
+
+  it('runs a play from the lock screen and seeks to the native position', () => {
+    expect(
+      reconcileHostPlayer({
+        ...base,
+        playerPlaying: true,
+        hostPlaying: false,
+        didJustFinish: false,
+        currentTimeMs: 42_000,
+        hostPositionMs: 42_000,
+      }),
+    ).toEqual({ type: 'play', positionMs: 42_000 });
+  });
+
+  it('handles a finish before a play/pause mismatch even once', () => {
+    expect(
+      reconcileHostPlayer({ ...base, didJustFinish: true, finishHandled: true }),
+    ).toEqual({ type: 'pause' });
+    expect(
+      reconcileHostPlayer({ ...base, didJustFinish: true, recentlyCommanded: true }),
+    ).toEqual({ type: 'none' });
   });
 });
 

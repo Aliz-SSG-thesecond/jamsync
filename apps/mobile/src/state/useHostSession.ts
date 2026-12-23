@@ -8,6 +8,7 @@ import {
   PROTOCOL_VERSION,
   HostPlayback,
   makeId,
+  reconcileHostPlayer,
   type Guest,
   type HostChangeReason,
   type PlaybackState,
@@ -442,39 +443,44 @@ export function useHostSession({
     const playback = playbackRef.current;
     const track = playback.currentTrack;
     if (!track || status !== 'live') return;
-    if (Date.now() - lastCommandAtRef.current < 500) return;
 
-    if (playerStatus.playing !== playback.playing) {
-      if (playerStatus.playing) {
-        const actual = playerStatus.currentTime * 1000;
-        playback.seek(actual);
+    const action = reconcileHostPlayer({
+      playerPlaying: playerStatus.playing,
+      didJustFinish: playerStatus.didJustFinish,
+      playerLoaded: playerStatus.isLoaded,
+      currentTimeMs: playerStatus.currentTime * 1000,
+      hostPlaying: playback.playing,
+      hostPositionMs: playback.currentPosition(),
+      hasNext: playback.currentQueue.length > 0,
+      finishHandled: finishHandledRef.current,
+      recentlyCommanded: Date.now() - lastCommandAtRef.current < 500,
+    });
+
+    switch (action.type) {
+      case 'next':
+        finishHandledRef.current = true;
+        next();
+        break;
+      case 'stop':
+        finishHandledRef.current = true;
+        playback.pause();
+        broadcast('pause');
+        break;
+      case 'play':
+        playback.seek(action.positionMs);
         playback.play();
         broadcast('play');
-      } else {
+        break;
+      case 'pause':
         playback.pause();
         broadcast('pause');
-      }
-      return;
-    }
-
-    if (playerStatus.isLoaded && playback.playing) {
-      const actual = playerStatus.currentTime * 1000;
-      const expected = playback.currentPosition();
-      if (Math.abs(actual - expected) > 1600) {
-        playback.seek(actual);
+        break;
+      case 'seek':
+        playback.seek(action.positionMs);
         broadcast('seek');
-      }
-    }
-
-    if (playerStatus.didJustFinish && playback.playing && !finishHandledRef.current) {
-      finishHandledRef.current = true;
-      const nextTrack = playback.currentQueue[0];
-      if (nextTrack) {
-        next();
-      } else {
-        playback.pause();
-        broadcast('pause');
-      }
+        break;
+      case 'none':
+        break;
     }
   }, [playerStatus, status, broadcast, next]);
 

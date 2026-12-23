@@ -146,6 +146,64 @@ export class HostPlayback {
   }
 }
 
+export type HostReconcileAction =
+  | { type: 'none' }
+  | { type: 'next' }
+  | { type: 'stop' }
+  | { type: 'play'; positionMs: number }
+  | { type: 'pause' }
+  | { type: 'seek'; positionMs: number };
+
+export interface HostReconcileInput {
+  /** Native player is actually playing. */
+  playerPlaying: boolean;
+  /** Native player reported end of the loaded track. */
+  didJustFinish: boolean;
+  playerLoaded: boolean;
+  /** Native player position in milliseconds. */
+  currentTimeMs: number;
+  /** Host anchor is playing. */
+  hostPlaying: boolean;
+  /** Host anchor position in milliseconds. */
+  hostPositionMs: number;
+  hasNext: boolean;
+  finishHandled: boolean;
+  /** A user/host command landed recently; let its own effect apply first. */
+  recentlyCommanded: boolean;
+}
+
+/**
+ * Decide how the host should reconcile the native player with its anchor.
+ * A track finishing is checked before the play/pause mismatch: at end of
+ * track the native player reports `playing: false` and `didJustFinish: true`,
+ * while the anchor is still marked playing. Treating that as a pause
+ * swallowed the finish and broke queue auto-advance.
+ */
+export function reconcileHostPlayer(input: HostReconcileInput): HostReconcileAction {
+  if (input.recentlyCommanded) return { type: 'none' };
+
+  if (input.didJustFinish && input.hostPlaying && !input.finishHandled) {
+    return input.hasNext ? { type: 'next' } : { type: 'stop' };
+  }
+
+  if (input.playerPlaying !== input.hostPlaying) {
+    if (input.playerPlaying) {
+      return { type: 'play', positionMs: input.currentTimeMs };
+    }
+    return { type: 'pause' };
+  }
+
+  if (
+    input.playerLoaded &&
+    input.hostPlaying &&
+    Math.abs(input.currentTimeMs - input.hostPositionMs) > 1600
+  ) {
+    return { type: 'seek', positionMs: input.currentTimeMs };
+  }
+
+  return { type: 'none' };
+}
+
 export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
