@@ -166,6 +166,7 @@ function HostSessionView({ track, displayName }: { track: StoredTrack; displayNa
   };
 
   const shareInvite = async () => {
+    if (!engine.joinUrl) return;
     try {
       await Share.share({
         title: 'Join my JamSync room',
@@ -207,9 +208,23 @@ function HostSessionView({ track, displayName }: { track: StoredTrack; displayNa
           <View style={styles.liveDivider} />
           <Ionicons name="wifi" size={13} color={colors.muted} />
           <Text style={styles.liveNetwork} numberOfLines={1}>
-            {engine.ip ? `${engine.ip}:${engine.port}` : 'Local network'}
+            {engine.ip ? `${engine.ip}:${engine.port}` : 'No network address yet'}
           </Text>
         </View>
+
+        {!engine.ip ? (
+          <View style={styles.noIpNotice}>
+            <Ionicons name="cloud-offline-outline" size={20} color={colors.amber} />
+            <View style={{ flex: 1 }}>
+              <Text style={styles.noIpTitle}>No Wi-Fi or hotspot address</Text>
+              <Text style={styles.noIpBody}>
+                Connect this phone to Wi-Fi or start a hotspot so friends can join. The room is
+                still running, but QR and sharing stay hidden until an address appears.
+              </Text>
+            </View>
+            <Button label="Retry" variant="secondary" size="sm" onPress={engine.retryIp} />
+          </View>
+        ) : null}
 
         <View style={styles.nowPlaying}>
           <Artwork
@@ -516,35 +531,49 @@ function QRModal({
             <IconButton name="close" accessibilityLabel="Close QR code" onPress={onClose} />
           </View>
 
-          <View style={styles.qrCard}>
-            <QRCode
-              value={engine.joinUrl}
-              size={216}
-              color={colors.ink}
-              backgroundColor="#FFFFFF"
-              ecl="M"
-            />
-          </View>
+          {engine.joinUrl ? (
+            <>
+              <View style={styles.qrCard}>
+                <QRCode
+                  value={engine.joinUrl}
+                  size={216}
+                  color={colors.ink}
+                  backgroundColor="#FFFFFF"
+                  ecl="M"
+                />
+              </View>
 
-          <View style={styles.qrTrack}>
-            <ArtworkTile color={track.artworkColor} size={40} />
-            <View style={{ flex: 1 }}>
-              <Text style={styles.qrTrackTitle} numberOfLines={1}>
-                {track.title}
+              <View style={styles.qrTrack}>
+                <ArtworkTile color={track.artworkColor} size={40} />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.qrTrackTitle} numberOfLines={1}>
+                    {track.title}
+                  </Text>
+                  <Text style={styles.qrTrackArtist} numberOfLines={1}>
+                    Hosted by {engine.hostName}
+                  </Text>
+                </View>
+                <Pill label={`${engine.ip}:${engine.port}`} tone="neutral" />
+              </View>
+
+              <Text style={styles.qrHint}>
+                On the same Wi-Fi, friends can also open JamSync → Join and pick your room from the
+                nearby list. If the network blocks discovery, this code always works.
               </Text>
-              <Text style={styles.qrTrackArtist} numberOfLines={1}>
-                Hosted by {engine.hostName}
+
+              <Button label="Share invite link" icon="share-outline" onPress={onShare} fullWidth />
+            </>
+          ) : (
+            <View style={styles.qrUnavailable}>
+              <Ionicons name="cloud-offline-outline" size={30} color={colors.amber} />
+              <Text style={styles.qrUnavailableTitle}>No network address yet</Text>
+              <Text style={styles.qrUnavailableBody}>
+                Connect this phone to Wi-Fi or a hotspot, wait a moment, then retry. JamSync will
+                not show a QR code or share link until it has a real LAN address.
               </Text>
+              <Button label="Retry address" icon="refresh-outline" onPress={engine.retryIp} fullWidth />
             </View>
-            <Pill label={engine.ip ? `${engine.ip}:${engine.port}` : 'Starting…'} tone="neutral" />
-          </View>
-
-          <Text style={styles.qrHint}>
-            On the same Wi-Fi, friends can also open JamSync → Join and pick your room from the
-            nearby list. If the network blocks discovery, this code always works.
-          </Text>
-
-          <Button label="Share invite link" icon="share-outline" onPress={onShare} fullWidth />
+          )}
           <Button label="Done" variant="ghost" onPress={onClose} fullWidth />
         </View>
       </View>
@@ -668,6 +697,28 @@ const styles = StyleSheet.create({
     fontFamily: fonts.mono,
     fontSize: 10,
     color: colors.muted,
+  },
+  noIpNotice: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.md,
+    backgroundColor: 'rgba(255,209,102,0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,209,102,0.3)',
+    borderRadius: radius.md,
+    padding: 12,
+  },
+  noIpTitle: {
+    fontFamily: fonts.bold,
+    fontSize: 14,
+    color: colors.text,
+  },
+  noIpBody: {
+    fontFamily: fonts.medium,
+    fontSize: 12,
+    lineHeight: 17,
+    color: colors.muted,
+    marginTop: 2,
   },
   nowPlaying: {
     alignItems: 'center',
@@ -976,5 +1027,26 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 18,
     color: colors.muted,
+  },
+  qrUnavailable: {
+    alignItems: 'center',
+    gap: space.md,
+    backgroundColor: colors.bgSoft,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.lg,
+    padding: space.lg,
+  },
+  qrUnavailableTitle: {
+    fontFamily: fonts.bold,
+    fontSize: 16,
+    color: colors.text,
+  },
+  qrUnavailableBody: {
+    fontFamily: fonts.medium,
+    fontSize: 13,
+    lineHeight: 19,
+    color: colors.muted,
+    textAlign: 'center',
   },
 });

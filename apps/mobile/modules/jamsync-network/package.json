@@ -1,0 +1,6 @@
+{
+  "name": "jamsync-network",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local Expo module exposing Android LAN IPv4 addresses, including hotspot interfaces."
+}

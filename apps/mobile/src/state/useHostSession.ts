@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, type AppStateStatus } from 'react-native';
 import NetInfo from '@react-native-community/netinfo';
 import * as Crypto from 'expo-crypto';
-import { getIpAddressAsync } from 'expo-network';
 import { useAudioPlayer, useAudioPlayerStatus, type AudioPlayer } from 'expo-audio';
 
 import {
@@ -17,6 +16,7 @@ import {
 
 import { attachLockScreen, detachLockScreen } from '@/lib/audio';
 import { publishSession } from '@/lib/discovery';
+import { getHostIpAddressAsync } from '@/lib/localIp';
 import type { StoredTrack } from '@/lib/db';
 import { JamSyncServer, type HostedTrack } from '@/lib/server/jamsyncServer';
 import { toPublicTrack } from '@/lib/track';
@@ -37,7 +37,7 @@ export interface HostSessionEngine {
   port: number | null;
   ip: string | null;
   token: string;
-  joinUrl: string;
+  joinUrl: string | null;
   guests: Guest[];
   queue: StoredTrack[];
   currentTrack: StoredTrack | null;
@@ -52,6 +52,7 @@ export interface HostSessionEngine {
   removeFromQueue: (trackId: string) => void;
   endSession: (reason?: 'host_left' | 'ended') => Promise<void>;
   rebroadcast: () => void;
+  retryIp: () => void;
 }
 
 const SUGGEST_REFRESH_MS = 200;
@@ -159,10 +160,11 @@ export function useHostSession({
 
   const refreshIp = useCallback(async () => {
     try {
-      const address = await getIpAddressAsync();
-      if (mountedRef.current && address && address !== '0.0.0.0') setIp(address);
+      const address = await getHostIpAddressAsync();
+      if (mountedRef.current) setIp(address);
       return address;
     } catch {
+      if (mountedRef.current) setIp(null);
       return null;
     }
   }, []);
@@ -170,6 +172,12 @@ export function useHostSession({
   const broadcast = useCallback((reason: HostChangeReason) => {
     serverRef.current?.broadcastState(reason);
   }, []);
+
+  const retryIp = useCallback(() => {
+    void refreshIp().then((address) => {
+      if (address) broadcast('tick');
+    });
+  }, [broadcast, refreshIp]);
 
   const markCommand = useCallback(() => {
     lastCommandAtRef.current = Date.now();
@@ -490,14 +498,13 @@ export function useHostSession({
   }, [broadcast, refreshIp, status]);
 
   const joinUrl = useMemo(() => {
-    const address = ip ?? 'YOUR-HOST-IP';
-    const boundPort = port ?? 0;
+    if (!ip || !port) return null;
     const params = new URLSearchParams({
       session: sessionId,
       token: token,
       name: hostName,
     });
-    return `jamsync://${address}:${boundPort}?${params.toString()}`;
+    return `jamsync://${ip}:${port}?${params.toString()}`;
   }, [hostName, ip, port, sessionId, token]);
 
   return {
@@ -523,6 +530,7 @@ export function useHostSession({
     removeFromQueue,
     endSession,
     rebroadcast: () => broadcast('tick'),
+    retryIp,
   };
 }
 
