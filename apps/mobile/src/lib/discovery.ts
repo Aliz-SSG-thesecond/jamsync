@@ -34,13 +34,15 @@ interface PublishInput {
   port: number;
 }
 
-/**
- * Advertise this phone as a JamSync host via mDNS/Bonjour.
- * Returns a stop function. Failures are non-fatal: the QR code always works.
- */
-export async function publishSession(input: PublishInput): Promise<() => void> {
+interface PublishedSession {
+  /** Unpublishes using the name the OS actually registered. */
+  stop: () => Promise<void>;
+}
+
+async function publishOnce(input: PublishInput): Promise<PublishedSession> {
   const zeroconf = new Zeroconf();
-  const serviceName = `JamSync ${input.sessionId.slice(0, 6).toUpperCase()}`;
+  const requestedName = `JamSync ${input.sessionId.slice(0, 6).toUpperCase()}`;
+  let registeredName = requestedName;
   const txt: Record<string, string> = {
     v: '1',
     sid: input.sessionId,
@@ -49,20 +51,30 @@ export async function publishSession(input: PublishInput): Promise<() => void> {
     track: input.trackTitle ?? '',
   };
   try {
-    await zeroconf.publishService({
+    const published = await zeroconf.publishService({
       type: JAMSYNC_SERVICE_TYPE,
       protocol: JAMSYNC_SERVICE_PROTOCOL,
       domain: JAMSYNC_SERVICE_DOMAIN,
-      name: serviceName,
+      name: requestedName,
       port: input.port,
       txt,
     });
+    // The OS may rename a colliding service (for example "Name (2)").
+    // Unpublishing the requested name would leave the real record stale.
+    const actualName = (published as { name?: unknown } | null | undefined)?.name;
+    if (typeof actualName === 'string' && actualName.length > 0) {
+      registeredName = actualName;
+    }
   } catch {
     // Multicast is often blocked on guest Wi-Fi. Keep the server up; QR joins.
   }
-  return () => {
+
+  let stopped = false;
+  const stop = async () => {
+    if (stopped) return;
+    stopped = true;
     try {
-      zeroconf.unpublishService(serviceName);
+      await zeroconf.unpublishService(registeredName);
     } catch {
       // Ignore unpublish races.
     }
@@ -76,6 +88,56 @@ export async function publishSession(input: PublishInput): Promise<() => void> {
     } catch {
       // Ignore.
     }
+  };
+  return { stop };
+}
+
+/**
+ * Advertise this phone as a JamSync host via mDNS/Bonjour.
+ * Returns a stop function. Failures are non-fatal: the QR code always works.
+ */
+export async function publishSession(input: PublishInput): Promise<() => Promise<void>> {
+  return (await publishOnce(input)).stop;
+}
+
+export interface SessionAdvertiser {
+  /** Replace the current advertisement. Serialized publish/unpublish calls. */
+  advertise: (input: PublishInput) => Promise<void>;
+  /** Unpublish the latest service and clean up. */
+  stop: () => Promise<void>;
+}
+
+/**
+ * Serializes mDNS publish/unpublish. Rapid track changes and session teardown
+ * must not race each other, or an old service name can remain advertised.
+ */
+export function createSessionAdvertiser(): SessionAdvertiser {
+  let chain: Promise<void> = Promise.resolve();
+  let currentStop: (() => Promise<void>) | null = null;
+
+  const enqueue = (task: () => Promise<void>): Promise<void> => {
+    const result = chain.then(task, task);
+    chain = result.catch(() => undefined);
+    return result;
+  };
+
+  const unpublishCurrent = async () => {
+    const stop = currentStop;
+    currentStop = null;
+    if (stop) await stop();
+  };
+
+  return {
+    advertise: (input) =>
+      enqueue(async () => {
+        await unpublishCurrent();
+        const published = await publishOnce(input);
+        currentStop = published.stop;
+      }),
+    stop: () =>
+      enqueue(async () => {
+        await unpublishCurrent();
+      }),
   };
 }
 

@@ -16,7 +16,7 @@ import {
 } from '@jamsync/core';
 
 import { attachLockScreen, detachLockScreen } from '@/lib/audio';
-import { publishSession } from '@/lib/discovery';
+import { createSessionAdvertiser, type SessionAdvertiser } from '@/lib/discovery';
 import { getHostIpAddressAsync } from '@/lib/localIp';
 import type { StoredTrack } from '@/lib/db';
 import { JamSyncServer, type HostedTrack } from '@/lib/server/jamsyncServer';
@@ -91,7 +91,7 @@ export function useHostSession({
     hostNameRef.current = hostName;
   }, [hostName]);
   const serverRef = useRef<JamSyncServer | null>(null);
-  const stopMdnsRef = useRef<(() => void) | null>(null);
+  const advertiserRef = useRef<SessionAdvertiser | null>(null);
   const lastCommandAtRef = useRef(0);
   const finishHandledRef = useRef(false);
   const endedRef = useRef(false);
@@ -142,20 +142,14 @@ export function useHostSession({
   const advertise = useCallback((trackTitle?: string) => {
     const server = serverRef.current;
     if (!server?.port) return;
-    stopMdnsRef.current?.();
-    stopMdnsRef.current = null;
-    void publishSession({
+    const advertiser = advertiserRef.current ?? createSessionAdvertiser();
+    advertiserRef.current = advertiser;
+    void advertiser.advertise({
       sessionId: sessionId,
       hostName: hostNameRef.current || 'Host',
       token: token,
       trackTitle: trackTitle ?? currentTrackRef.current?.title ?? '',
       port: server.port,
-    }).then((stop) => {
-      if (!mountedRef.current) {
-        stop();
-        return;
-      }
-      stopMdnsRef.current = stop;
     });
   }, [sessionId, token]);
 
@@ -281,8 +275,9 @@ export function useHostSession({
       mountedRef.current = false;
       cancelled = true;
       endedRef.current = true;
-      stopMdnsRef.current?.();
-      stopMdnsRef.current = null;
+      const advertiser = advertiserRef.current;
+      advertiserRef.current = null;
+      if (advertiser) void advertiser.stop();
       detachLockScreen(player);
       const server = serverRef.current;
       serverRef.current = null;
@@ -429,8 +424,9 @@ export function useHostSession({
     } catch {
       // Ignore.
     }
-    stopMdnsRef.current?.();
-    stopMdnsRef.current = null;
+    const advertiser = advertiserRef.current;
+    advertiserRef.current = null;
+    if (advertiser) await advertiser.stop();
     const server = serverRef.current;
     serverRef.current = null;
     if (server) await server.stop(reason);
