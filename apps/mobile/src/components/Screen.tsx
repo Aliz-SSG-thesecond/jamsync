@@ -1,7 +1,6 @@
 import React from 'react';
 import {
   KeyboardAvoidingView,
-  Platform,
   StyleSheet,
   View,
   type StyleProp,
@@ -60,11 +59,10 @@ export function Screen({
   );
 
   if (!keyboard) return body;
+  // Android is edge-to-edge, so the window no longer resizes for the keyboard.
+  // Padding works on both platforms; "pan" must not be set alongside it.
   return (
-    <KeyboardAvoidingView
-      style={styles.flex}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-    >
+    <KeyboardAvoidingView style={styles.flex} behavior="padding">
       {body}
     </KeyboardAvoidingView>
   );

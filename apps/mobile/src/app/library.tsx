@@ -18,6 +18,7 @@ import { ArtworkTile } from '@/components/Artwork';
 import { Button, IconButton } from '@/components/Button';
 import { Screen } from '@/components/Screen';
 import { TopBar } from '@/components/TopBar';
+import { useKeyboardScroll } from '@/components/useKeyboardScroll';
 import { EmptyState, Pill, TextField } from '@/components/ui';
 import type { StoredTrack } from '@/lib/db';
 import { useApp } from '@/state/AppProvider';
@@ -28,6 +29,7 @@ export default function LibraryScreen() {
   const { tracks, importAudio, ready } = useApp();
   const [query, setQuery] = useState('');
   const [importing, setImporting] = useState(false);
+  const { scrollRef, onScroll } = useKeyboardScroll<FlatList<StoredTrack>>();
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -85,7 +87,7 @@ export default function LibraryScreen() {
   };
 
   return (
-    <Screen glow="lime" edges={['top']}>
+    <Screen glow="lime" edges={['top']} keyboard>
       <TopBar
         onBack={false}
         caption="On this phone"
@@ -117,7 +119,10 @@ export default function LibraryScreen() {
           />
         </View>
       ) : (
-        <FlatList
+        <FlatList<StoredTrack>
+          ref={scrollRef}
+          onScroll={onScroll}
+          scrollEventThrottle={16}
           data={filtered}
           keyExtractor={(item) => item.id}
           contentContainerStyle={styles.list}

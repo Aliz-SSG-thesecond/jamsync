@@ -1,5 +1,13 @@
 import React, { useMemo, useState } from 'react';
-import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import {
+  Alert,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+  type ScrollViewInstance,
+} from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 
@@ -9,6 +17,7 @@ import { Artwork } from '@/components/Artwork';
 import { Button } from '@/components/Button';
 import { Screen } from '@/components/Screen';
 import { TopBar } from '@/components/TopBar';
+import { useKeyboardScroll } from '@/components/useKeyboardScroll';
 import { Row, TextField } from '@/components/ui';
 import { useApp } from '@/state/AppProvider';
 import { colors, fonts, space, type } from '@/theme';
@@ -22,6 +31,7 @@ export default function TrackEditScreen() {
   const [title, setTitle] = useState(track?.title ?? '');
   const [artist, setArtist] = useState(track?.artist ?? '');
   const [saving, setSaving] = useState(false);
+  const { scrollRef, onScroll } = useKeyboardScroll<ScrollViewInstance>();
 
   if (!track) {
     return (
@@ -71,7 +81,13 @@ export default function TrackEditScreen() {
   return (
     <Screen glow="blue" keyboard>
       <TopBar title="Track details" onBack={() => router.back()} />
-      <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+      <ScrollView
+        ref={scrollRef}
+        onScroll={onScroll}
+        scrollEventThrottle={16}
+        contentContainerStyle={styles.content}
+        keyboardShouldPersistTaps="handled"
+      >
         <View style={styles.hero}>
           <Artwork color={track.artworkColor} title={track.title} size={168} radiusSize={30} />
           <View style={{ flex: 1, gap: 6 }}>

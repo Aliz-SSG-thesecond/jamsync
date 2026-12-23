@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, View, type ScrollViewInstance } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter, type Href } from 'expo-router';
 
@@ -9,6 +9,7 @@ import { Artwork, ArtworkTile } from '@/components/Artwork';
 import { Button } from '@/components/Button';
 import { Screen } from '@/components/Screen';
 import { TopBar } from '@/components/TopBar';
+import { useKeyboardScroll } from '@/components/useKeyboardScroll';
 import { Card, EmptyState, Pill, TextField } from '@/components/ui';
 import { useApp } from '@/state/AppProvider';
 import { colors, fonts, radius, space, type } from '@/theme';
@@ -28,6 +29,7 @@ export default function HostSetupScreen() {
   const [pickedId, setPickedId] = useState<string | null>(initialId);
   const [name, setName] = useState(displayName);
   const [starting, setStarting] = useState(false);
+  const { scrollRef, onScroll } = useKeyboardScroll<ScrollViewInstance>();
   const selectedId = tracks.some((track) => track.id === pickedId)
     ? pickedId
     : (tracks[0]?.id ?? null);
@@ -68,12 +70,15 @@ export default function HostSetupScreen() {
   }
 
   return (
-    <Screen glow="lime">
+    <Screen glow="lime" keyboard>
       <TopBar
         title="Host a session"
         right={<Pill label="Host" tone="lime" dot />}
       />
       <ScrollView
+        ref={scrollRef}
+        onScroll={onScroll}
+        scrollEventThrottle={16}
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"

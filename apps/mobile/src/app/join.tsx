@@ -7,6 +7,7 @@ import {
   StyleSheet,
   Text,
   View,
+  type ScrollViewInstance,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter, type Href } from 'expo-router';
@@ -15,6 +16,7 @@ import { Button, IconButton } from '@/components/Button';
 import { Radar } from '@/components/Radar';
 import { Screen } from '@/components/Screen';
 import { TopBar } from '@/components/TopBar';
+import { useKeyboardScroll } from '@/components/useKeyboardScroll';
 import { Card, Pill, TextField } from '@/components/ui';
 import { discoverSessions, type DiscoveredHost } from '@/lib/discovery';
 import { colors, fonts, radius, space, type } from '@/theme';
@@ -38,6 +40,7 @@ export default function JoinScreen() {
   const [checking, setChecking] = useState<string | null>(null);
   const [tipIndex, setTipIndex] = useState(0);
   const mounted = useRef(true);
+  const { scrollRef, onScroll } = useKeyboardScroll<ScrollViewInstance>();
 
   useEffect(() => {
     mounted.current = true;
@@ -130,6 +133,9 @@ export default function JoinScreen() {
         }
       />
       <ScrollView
+        ref={scrollRef}
+        onScroll={onScroll}
+        scrollEventThrottle={16}
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"

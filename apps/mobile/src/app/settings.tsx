@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Alert, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, ScrollView, StyleSheet, Text, View, type ScrollViewInstance } from 'react-native';
 import Constants from 'expo-constants';
 import { useRouter } from 'expo-router';
 
@@ -7,6 +7,7 @@ import { BrandMark } from '@/components/BrandMark';
 import { Button } from '@/components/Button';
 import { Screen } from '@/components/Screen';
 import { TopBar } from '@/components/TopBar';
+import { useKeyboardScroll } from '@/components/useKeyboardScroll';
 import { Card, Row, TextField } from '@/components/ui';
 import { useApp } from '@/state/AppProvider';
 import { colors, fonts, space, type } from '@/theme';
@@ -17,6 +18,7 @@ export default function SettingsScreen() {
   const [draftName, setDraftName] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const name = draftName ?? displayName;
+  const { scrollRef, onScroll } = useKeyboardScroll<ScrollViewInstance>();
 
   const save = async () => {
     await setDisplayName(name.trim() || 'Music lover');
@@ -26,9 +28,12 @@ export default function SettingsScreen() {
   };
 
   return (
-    <Screen glow="lime">
+    <Screen glow="lime" keyboard>
       <TopBar title="Settings" onBack={() => router.back()} />
       <ScrollView
+        ref={scrollRef}
+        onScroll={onScroll}
+        scrollEventThrottle={16}
         contentContainerStyle={styles.content}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
