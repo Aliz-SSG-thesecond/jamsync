@@ -10,6 +10,7 @@ import {
   StyleSheet,
   Text,
   View,
+  useWindowDimensions,
   type LayoutChangeEvent,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
@@ -74,6 +75,11 @@ function HostSessionView({ track, displayName }: { track: StoredTrack; displayNa
   const [qrOpen, setQrOpen] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
   const [waveWidth, setWaveWidth] = useState(1);
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  // Keep playback controls on screen even on short phones (e.g. 360x640).
+  const coverSize = Math.round(
+    Math.min(286, Math.max(132, windowWidth - 104), Math.max(140, windowHeight - 462)),
+  );
 
   const requestEnd = () => {
     Alert.alert(
@@ -230,8 +236,8 @@ function HostSessionView({ track, displayName }: { track: StoredTrack; displayNa
           <Artwork
             color={current.artworkColor}
             title={current.title}
-            size={286}
-            radiusSize={34}
+            size={coverSize}
+            radiusSize={Math.max(24, Math.round(coverSize * 0.12))}
             label="HOSTING NOW"
             style={styles.cover}
           />

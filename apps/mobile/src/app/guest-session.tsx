@@ -9,6 +9,7 @@ import {
   StyleSheet,
   Text,
   View,
+  useWindowDimensions,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter, type Href } from 'expo-router';
@@ -86,6 +87,14 @@ function GuestSessionView({
   const { tracks } = useApp();
   const engine = useGuestSession({ host, port, sessionId, token, hostName });
   const [suggestOpen, setSuggestOpen] = useState(false);
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  // Keep the waveform/progress visible on short phones (e.g. 360x640).
+  const coverSize = Math.round(
+    Math.min(270, Math.max(132, windowWidth - 104), Math.max(140, windowHeight - 392)),
+  );
+  const downloadArtSize = Math.round(
+    Math.min(210, Math.max(120, windowWidth - 104), Math.max(140, windowHeight * 0.26)),
+  );
 
   const goJoin = () => {
     if (router.canGoBack()) router.back();
@@ -178,7 +187,13 @@ function GuestSessionView({
         <View style={styles.downloadWrap}>
           <View style={styles.downloadArt}>
             {track ? (
-              <Artwork color={track.artworkColor} title={track.title} size={210} radiusSize={30} label="RECEIVING" />
+              <Artwork
+                color={track.artworkColor}
+                title={track.title}
+                size={downloadArtSize}
+                radiusSize={Math.max(24, Math.round(downloadArtSize * 0.14))}
+                label="RECEIVING"
+              />
             ) : (
               <ActivityIndicator color={colors.lime} />
             )}
@@ -260,8 +275,8 @@ function GuestSessionView({
             <Artwork
               color={track.artworkColor}
               title={track.title}
-              size={270}
-              radiusSize={34}
+              size={coverSize}
+              radiusSize={Math.max(24, Math.round(coverSize * 0.126))}
               label="PLAYING IN SYNC"
               style={styles.cover}
             />
