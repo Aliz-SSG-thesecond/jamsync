@@ -187,7 +187,7 @@ const styles = StyleSheet.create({
   },
   middle: {
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'stretch',
   },
   frame: {
     borderRadius: 30,
