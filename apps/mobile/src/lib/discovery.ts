@@ -1,8 +1,18 @@
 import Zeroconf, { type Service } from 'react-native-zeroconf';
 
+import { sessionDescriptorSchema } from '@jamsync/core';
+
+import { getLocalIpv4AddressesAsync } from './localIp';
+
 export const JAMSYNC_SERVICE_TYPE = 'jamsync';
 export const JAMSYNC_SERVICE_PROTOCOL = 'tcp';
 export const JAMSYNC_SERVICE_DOMAIN = 'local.';
+
+const SUBNET_PROBE_DELAY_MS = 5_000;
+const SUBNET_PROBE_PORT = 8765;
+const SUBNET_PROBE_TIMEOUT_MS = 350;
+const SUBNET_PROBE_CONCURRENCY = 24;
+const SESSION_FETCH_TIMEOUT_MS = 1_500;
 
 export interface DiscoveredHost {
   id: string;
@@ -94,6 +104,110 @@ function serviceToHost(service: Service): DiscoveredHost | null {
   };
 }
 
+async function fetchJsonWithTimeout(
+  url: string,
+  timeoutMs: number,
+  controllers: Set<AbortController>,
+): Promise<unknown> {
+  const controller = new AbortController();
+  controllers.add(controller);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!response.ok) return null;
+    return (await response.json()) as unknown;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    controllers.delete(controller);
+  }
+}
+
+async function probeHost(
+  ip: string,
+  controllers: Set<AbortController>,
+): Promise<DiscoveredHost | null> {
+  const baseUrl = `http://${ip}:${SUBNET_PROBE_PORT}`;
+  const health = await fetchJsonWithTimeout(
+    `${baseUrl}/health`,
+    SUBNET_PROBE_TIMEOUT_MS,
+    controllers,
+  );
+  if (!health || typeof health !== 'object') return null;
+  const marker = health as { ok?: unknown; app?: unknown };
+  if (marker.ok !== true || marker.app !== 'jamsync') return null;
+
+  const descriptor = await fetchJsonWithTimeout(
+    `${baseUrl}/session`,
+    SESSION_FETCH_TIMEOUT_MS,
+    controllers,
+  );
+  if (!descriptor) return null;
+  const parsed = sessionDescriptorSchema.safeParse(descriptor);
+  if (!parsed.success) return null;
+  const summary = parsed.data;
+  return {
+    id: summary.id,
+    serviceName: `subnet:${ip}:${summary.port}`,
+    hostName: summary.hostName,
+    host: ip,
+    port: summary.port,
+    sessionId: summary.id,
+    token: summary.token || undefined,
+    trackTitle: summary.track?.title || undefined,
+    lastSeenAt: Date.now(),
+  };
+}
+
+function hostsInLocalSubnets(addresses: string[]): string[] {
+  const own = new Set(addresses);
+  const prefixes = new Set<string>();
+  for (const address of addresses) {
+    const parts = address.split('.');
+    if (parts.length !== 4) continue;
+    prefixes.add(parts.slice(0, 3).join('.'));
+  }
+  const hosts: string[] = [];
+  for (const prefix of prefixes) {
+    for (let octet = 1; octet <= 254; octet += 1) {
+      const ip = `${prefix}.${octet}`;
+      if (!own.has(ip)) hosts.push(ip);
+    }
+  }
+  return hosts;
+}
+
+async function probeLocalSubnet(
+  controllers: Set<AbortController>,
+  isCancelled: () => boolean,
+): Promise<DiscoveredHost[]> {
+  const addresses = await getLocalIpv4AddressesAsync();
+  if (addresses.length === 0) return [];
+  const targets = hostsInLocalSubnets(addresses);
+  if (targets.length === 0) return [];
+  const found = new Map<string, DiscoveredHost>();
+  let cursor = 0;
+  const workers = Array.from(
+    { length: Math.min(SUBNET_PROBE_CONCURRENCY, targets.length) },
+    async () => {
+      while (!isCancelled()) {
+        const index = cursor;
+        cursor += 1;
+        const ip = targets[index];
+        if (!ip) return;
+        const host = await probeHost(ip, controllers);
+        if (host && !isCancelled()) found.set(host.id, host);
+      }
+    },
+  );
+  await Promise.all(workers);
+  return [...found.values()];
+}
+
 export interface DiscoveryHandle {
   stop: () => void;
 }
@@ -101,6 +215,10 @@ export interface DiscoveryHandle {
 /**
  * Listen for nearby JamSync hosts. The callback fires whenever the list
  * changes (host found, resolved, or removed).
+ *
+ * If mDNS fails (common on guest Wi-Fi or client-isolated networks), a
+ * one-shot HTTP probe of this phone's local /24 runs after ~5 seconds using
+ * the default host port.
  */
 export function discoverSessions(
   onChange: (hosts: DiscoveredHost[]) => void,
@@ -108,8 +226,11 @@ export function discoverSessions(
 ): DiscoveryHandle {
   const zeroconf = new Zeroconf();
   const hosts = new Map<string, DiscoveredHost>();
+  const controllers = new Set<AbortController>();
+  let stopped = false;
 
   const emit = () => {
+    if (stopped) return;
     onChange(
       [...hosts.values()].sort((a, b) => a.hostName.localeCompare(b.hostName)),
     );
@@ -149,8 +270,32 @@ export function discoverSessions(
     onError?.(error instanceof Error ? error.message : 'Discovery unavailable');
   }
 
+  const fallbackTimer = setTimeout(() => {
+    if (stopped) return;
+    void probeLocalSubnet(controllers, () => stopped)
+      .then((found) => {
+        if (stopped || found.length === 0) return;
+        for (const host of found) {
+          const previous = hosts.get(host.id);
+          hosts.set(host.id, { ...previous, ...host });
+        }
+        emit();
+      })
+      .catch(() => undefined);
+  }, SUBNET_PROBE_DELAY_MS);
+
   return {
     stop: () => {
+      stopped = true;
+      clearTimeout(fallbackTimer);
+      for (const controller of controllers) {
+        try {
+          controller.abort();
+        } catch {
+          // Ignore.
+        }
+      }
+      controllers.clear();
       try {
         zeroconf.stop();
       } catch {

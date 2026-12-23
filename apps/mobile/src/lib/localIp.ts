@@ -39,18 +39,13 @@ export function pickHostAddress(candidates: LocalAddress[]): string | null {
   return usable[0]?.address ?? null;
 }
 
-/**
- * Best-effort local IPv4 address for hosting. Android walks every active
- * interface so hotspot hosting works; iOS keeps expo-network's implementation.
- */
-export async function getHostIpAddressAsync(): Promise<string | null> {
+async function collectLocalAddresses(): Promise<LocalAddress[]> {
+  const candidates: LocalAddress[] = [];
   if (Platform.OS === 'android') {
     try {
       const native = requireOptionalNativeModule<JamSyncNetworkNativeModule>('JamSyncNetwork');
       if (native?.getLocalAddressesAsync) {
-        const candidates = await native.getLocalAddressesAsync();
-        const picked = pickHostAddress(candidates);
-        if (picked) return picked;
+        candidates.push(...(await native.getLocalAddressesAsync()));
       }
     } catch {
       // Fall back to expo-network below.
@@ -58,8 +53,37 @@ export async function getHostIpAddressAsync(): Promise<string | null> {
   }
   try {
     const address = await getIpAddressAsync();
-    return isUsableIpv4(address) ? address : null;
+    if (isUsableIpv4(address)) candidates.push({ interfaceName: '', address });
   } catch {
-    return null;
+    // No fallback address available.
   }
+  return candidates;
+}
+
+function rankedAddresses(candidates: LocalAddress[]): string[] {
+  const ordered = candidates
+    .filter((item) => isUsableIpv4(item.address))
+    .filter((item) => !item.interfaceName || !EXCLUDED_INTERFACE.test(item.interfaceName))
+    .map((item, index) => ({
+      address: item.address,
+      index,
+      rank: item.interfaceName ? interfaceRank(item.interfaceName) : 2,
+    }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index);
+  return [...new Set(ordered.map((item) => item.address))];
+}
+
+/** All usable LAN IPv4 addresses on this phone, hotspot interface first. */
+export async function getLocalIpv4AddressesAsync(): Promise<string[]> {
+  return rankedAddresses(await collectLocalAddresses());
+}
+
+/**
+ * Best-effort local IPv4 address for hosting. Android walks every active
+ * interface so hotspot hosting works; iOS keeps expo-network's implementation.
+ */
+export async function getHostIpAddressAsync(): Promise<string | null> {
+  const addresses = await getLocalIpv4AddressesAsync();
+  if (addresses[0]) return addresses[0];
+  return pickHostAddress(await collectLocalAddresses());
 }

@@ -55,7 +55,7 @@ export default function JoinScreen() {
     );
     const timeout = setTimeout(() => {
       if (mounted.current) setScanning(false);
-    }, 4500);
+    }, 9000);
     return () => {
       mounted.current = false;
       clearTimeout(timeout);
