@@ -189,3 +189,24 @@ export async function deleteLocalFile(uri: string): Promise<void> {
 export function fileExists(uri: string): Promise<boolean> {
   return FileSystem.getInfoAsync(uri).then((info) => info.exists && !info.isDirectory);
 }
+
+/**
+ * Confirm a downloaded file has the exact byte size and SHA-256 fingerprint
+ * advertised by the host before it is added to the local library.
+ */
+export async function verifyTrackFile(
+  uri: string,
+  expectedSizeBytes: number,
+  expectedSha256: string,
+): Promise<boolean> {
+  try {
+    const info = await FileSystem.getInfoAsync(uri);
+    if (!info.exists || info.isDirectory) return false;
+    const actualSize = 'size' in info && typeof info.size === 'number' ? info.size : -1;
+    if (actualSize < 0 || actualSize !== expectedSizeBytes) return false;
+    const digest = await sha256File(uri);
+    return digest.toLowerCase() === expectedSha256.toLowerCase();
+  } catch {
+    return false;
+  }
+}

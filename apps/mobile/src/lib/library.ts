@@ -10,6 +10,7 @@ import {
   importAudioToLibrary,
   mimeFromExtension,
   extensionFromUri,
+  verifyTrackFile,
   type DownloadProgress,
 } from './files';
 import {
@@ -122,7 +123,19 @@ export async function ensureTrackDownloaded(
 
   const extension = mimeToExtension(track.mimeType);
   const destination = `${(await import('./files')).tracksDirectory()}${track.sha256}.${extension}`;
-  const uri = await downloadTrackFile(`${hostUrl}${trackUrlPath}`, destination, onProgress);
+  let uri: string;
+  try {
+    uri = await downloadTrackFile(`${hostUrl}${trackUrlPath}`, destination, onProgress);
+  } catch (error) {
+    await deleteLocalFile(destination);
+    throw error;
+  }
+  const verified = await verifyTrackFile(uri, track.sizeBytes, track.sha256);
+  if (!verified) {
+    await deleteLocalFile(uri);
+    if (uri !== destination) await deleteLocalFile(destination);
+    throw new Error('The downloaded file did not match the host fingerprint. Tap retry to download it again.');
+  }
   return insertTrack(track, uri, 'download');
 }
 
