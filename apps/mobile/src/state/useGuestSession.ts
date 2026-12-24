@@ -42,6 +42,8 @@ export type GuestPhase =
 
 export type GuestEndedReason = 'host_left' | 'ended' | 'left' | null;
 
+export type GuestErrorKind = 'unreachable' | 'host' | 'download' | 'other';
+
 export interface GuestSessionParams {
   host: string;
   port: number;
@@ -62,6 +64,8 @@ export interface GuestSessionEngine {
   phase: GuestPhase;
   reconnecting: boolean;
   error: string | null;
+  errorKind: GuestErrorKind | null;
+  errorDetail: string | null;
   endedReason: GuestEndedReason;
   hostName: string;
   selfId: string;
@@ -122,6 +126,16 @@ const INITIAL_SYNC: SyncSnapshot = {
   lastActionAt: null,
 };
 
+class GuestConnectFailure extends Error {
+  constructor(
+    readonly kind: 'unreachable' | 'host',
+    readonly status: number | null,
+    readonly detail: string,
+  ) {
+    super(detail);
+  }
+}
+
 /**
  * Guest-side session: fetch the room over HTTP, download the track locally,
  * join the WebSocket control channel, estimate the host clock, then keep the
@@ -150,6 +164,8 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
   const [phase, setPhase] = useState<GuestPhase>('connecting');
   const [reconnecting, setReconnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorKind, setErrorKind] = useState<GuestErrorKind | null>(null);
+  const [errorDetail, setErrorDetail] = useState<string | null>(null);
   const [endedReason, setEndedReason] = useState<GuestEndedReason>(null);
   const [hostName, setHostName] = useState(routeHostName ?? 'Host');
   const [sessionId, setSessionId] = useState(routeSessionId ?? '');
@@ -165,6 +181,21 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
   const [positionMs, setPositionMs] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [suggestResult, setSuggestResult] = useState<SuggestResult | null>(null);
+
+  const clearError = useCallback(() => {
+    setError(null);
+    setErrorKind(null);
+    setErrorDetail(null);
+  }, []);
+
+  const reportError = useCallback(
+    (kind: GuestErrorKind, message: string, detail: string | null = null) => {
+      setErrorKind(kind);
+      setError(message);
+      setErrorDetail(detail);
+    },
+    [],
+  );
 
   /* ------------------------------- refs ------------------------------- */
 
@@ -620,7 +651,13 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
             attachLockScreen(player, nextTrack);
             player.setPlaybackRate(1, 'medium');
           } catch (e) {
-            setError(e instanceof Error ? e.message : 'Could not open the downloaded track');
+            const detail = describeError(e);
+            logDiagnostic('download', 'Could not open the downloaded track', detail);
+            reportError(
+              'download',
+              'Could not play the downloaded track on this phone.',
+              `${local.uri}: ${detail}`,
+            );
             setPhase('error');
             fatalRef.current = true;
             return;
@@ -650,7 +687,11 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
           }
           const detail = describeError(e);
           logDiagnostic('download', `Download failed for "${nextTrack.title}"`, `${trackUrl}: ${detail}`);
-          setError(`Couldn't download "${nextTrack.title}" from the host: ${detail}`);
+          reportError(
+            'download',
+            `Couldn't download "${nextTrack.title}" from the host.`,
+            `${trackUrl}: ${detail}`,
+          );
           setPhase('error');
         }
       } finally {
@@ -662,7 +703,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         }
       }
     },
-    [beginPrefetch, cancelPrefetchAsync, controller, flushPending, player],
+    [beginPrefetch, cancelPrefetchAsync, controller, flushPending, player, reportError],
   );
 
   const reasonForHostChange = useCallback((reason: HostChangeReason | 'welcome'): ResyncReason => {
@@ -750,7 +791,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         case 'welcome': {
           reconnectAttemptRef.current = 0;
           setReconnecting(false);
-          setError(null);
+          clearError();
           sessionIdRef.current = message.sessionId;
           setSessionId(message.sessionId);
           hostNameRef.current = message.hostName;
@@ -847,13 +888,17 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
           if (message.code === 'unauthorized' || message.code === 'wrong_session') {
             endedRef.current = true;
             fatalRef.current = true;
-            setError(`${message.message} (${message.code})`);
+            reportError(
+              'host',
+              'The host rejected this session.',
+              `${message.message} (${message.code})`,
+            );
             setPhase('error');
             setReconnecting(false);
             clearSessionTimers();
             void releaseGuestTrafficBindingAsync();
           } else {
-            setError(message.message);
+            reportError('host', message.message, message.message);
           }
           break;
         }
@@ -867,7 +912,18 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         }
       }
     },
-    [applyIncoming, clearSessionTimers, controller, finishBurst, loadTrack, player, startBurst, updateQueue],
+    [
+      applyIncoming,
+      clearError,
+      clearSessionTimers,
+      controller,
+      finishBurst,
+      loadTrack,
+      player,
+      reportError,
+      startBurst,
+      updateQueue,
+    ],
   );
 
   const scheduleReconnect = useCallback(
@@ -879,7 +935,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
       const detail = [closeInfo ? `WebSocket closed (${closeInfo})` : '', socketError]
         .filter(Boolean)
         .join('; ');
-      if (detail) setError(detail);
+      if (detail) reportError('unreachable', 'Connection dropped — reconnecting to the host…', detail);
       if (attempt === MAX_RECONNECT_ATTEMPTS) {
         logDiagnostic(
           'socket',
@@ -898,7 +954,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         void connectRef.current(true);
       }, delay);
     },
-    [],
+    [reportError],
   );
 
   const openSocket = useCallback(
@@ -910,7 +966,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
       } catch (e) {
         const detail = describeError(e);
         logDiagnostic('socket', `Could not open ${wsUrl}`, detail);
-        setError(`Could not open the control channel: ${detail}`);
+        reportError('unreachable', "Couldn't reach the host.", `Could not open ${wsUrl}: ${detail}`);
         setPhase('error');
         return;
       }
@@ -994,7 +1050,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         scheduleReconnect(gen);
       };
     },
-    [clearBurstTimers, handleServerMessage, scheduleReconnect],
+    [clearBurstTimers, handleServerMessage, reportError, scheduleReconnect],
   );
 
   const fetchSessionAt = useCallback(
@@ -1009,27 +1065,45 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
           });
         } catch (e) {
           if ((e as { name?: string } | null)?.name === 'AbortError') {
-            throw new Error(`no answer within ${SESSION_FETCH_TIMEOUT_MS / 1000}s`);
+            throw new GuestConnectFailure(
+              'unreachable',
+              null,
+              `${origin}/session: no answer within ${SESSION_FETCH_TIMEOUT_MS / 1000}s`,
+            );
           }
-          throw e;
+          throw new GuestConnectFailure(
+            'unreachable',
+            null,
+            `${origin}/session: ${describeError(e)}`,
+          );
         }
         const text = await response.text();
         if (!response.ok) {
           const snippet = text.trim().replace(/\s+/g, ' ').slice(0, 120);
-          throw new Error(`HTTP ${response.status} from /session${snippet ? `: ${snippet}` : ''}`);
+          throw new GuestConnectFailure(
+            'host',
+            response.status,
+            `${origin}/session: HTTP ${response.status}${snippet ? `: ${snippet}` : ''}`,
+          );
         }
         let raw: unknown;
         try {
           raw = JSON.parse(text) as unknown;
         } catch {
-          throw new Error('response was not valid JSON');
+          throw new GuestConnectFailure(
+            'host',
+            null,
+            `${origin}/session: response was not valid JSON`,
+          );
         }
         // The HTTP descriptor is wire data too; validate it before trusting it.
         const parsed = sessionDescriptorSchema.safeParse(raw);
         if (!parsed.success) {
           const issue = parsed.error.issues[0];
-          throw new Error(
-            `unexpected /session response${issue ? ` (${issue.path.join('.') || 'root'}: ${issue.message})` : ''}`,
+          throw new GuestConnectFailure(
+            'host',
+            null,
+            `${origin}/session: unexpected response${issue ? ` (${issue.path.join('.') || 'root'}: ${issue.message})` : ''}`,
           );
         }
         return parsed.data;
@@ -1046,7 +1120,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     const ordered = all.includes(current) ? [current, ...all.filter((origin) => origin !== current)] : all;
     return new Promise((resolve, reject) => {
       const controllers = ordered.map(() => new AbortController());
-      const failures: string[] = [];
+      const failures: (GuestConnectFailure | undefined)[] = [];
       let pending = ordered.length;
       let settled = false;
       ordered.forEach((origin, index) => {
@@ -1065,11 +1139,28 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
             resolve({ origin, info });
           })
           .catch((error: unknown) => {
-            failures[index] = `${origin}/session: ${describeError(error)}`;
+            failures[index] =
+              error instanceof GuestConnectFailure
+                ? error
+                : new GuestConnectFailure(
+                    'unreachable',
+                    null,
+                    `${origin}/session: ${describeError(error)}`,
+                  );
             pending -= 1;
             if (settled || pending > 0) return;
             settled = true;
-            reject(new Error(failures.filter(Boolean).join('; ')));
+            const list = failures.filter(
+              (item): item is GuestConnectFailure => item !== undefined,
+            );
+            const chosen = list.find((item) => item.kind === 'host') ?? list[0];
+            reject(
+              new GuestConnectFailure(
+                chosen?.kind ?? 'unreachable',
+                chosen?.status ?? null,
+                list.map((item) => item.detail).join('; '),
+              ),
+            );
           });
       });
     });
@@ -1084,7 +1175,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
       const gen = (connGenRef.current += 1);
       if (!isReconnect) {
         setPhase('connecting');
-        setError(null);
+        clearError();
         setReconnecting(false);
       }
       try {
@@ -1125,7 +1216,11 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         }
         openSocket(gen);
       } catch (e) {
-        const detail = describeError(e);
+        const failure =
+          e instanceof GuestConnectFailure
+            ? e
+            : new GuestConnectFailure('unreachable', null, describeError(e));
+        const detail = failure.detail;
         logDiagnostic(
           'session',
           isReconnect ? 'Reconnect could not reach the host' : 'Join could not reach the host',
@@ -1133,15 +1228,36 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         );
         if (gen !== connGenRef.current || endedRef.current) return;
         if (isReconnect) {
-          setError(`Reconnect could not reach the host: ${detail}`);
+          reportError('unreachable', 'Reconnecting could not reach the host.', detail);
           scheduleReconnect(gen);
         } else {
           setPhase('error');
-          setError(`Couldn't reach the host. ${detail}`);
+          if (failure.kind === 'host') {
+            reportError(
+              'host',
+              failure.status !== null
+                ? `The host returned an error (HTTP ${failure.status}).`
+                : 'The host returned a response JamSync could not read.',
+              detail,
+            );
+          } else {
+            reportError('unreachable', "Couldn't reach the host on this network.", detail);
+          }
         }
       }
     },
-    [openSocket, port, resolveSession, routeHostName, routeSessionId, routeToken, scheduleReconnect, host],
+    [
+      clearError,
+      host,
+      openSocket,
+      port,
+      reportError,
+      resolveSession,
+      routeHostName,
+      routeSessionId,
+      routeToken,
+      scheduleReconnect,
+    ],
   );
 
   const connectRef = useRef(connect);
@@ -1177,7 +1293,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         await connect(false);
       } catch (e) {
         if (!alive) return;
-        setError(e instanceof Error ? e.message : 'Could not start the session');
+        reportError('other', "Couldn't start the session.", describeError(e));
         setPhase('error');
       }
     };
@@ -1323,7 +1439,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     endedRef.current = false;
     fatalRef.current = false;
     reconnectAttemptRef.current = 0;
-    setError(null);
+    clearError();
     setEndedReason(null);
     setReconnecting(false);
     const current = trackRef.current;
@@ -1334,7 +1450,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
       setPhase('connecting');
     }
     connectRef.current(false);
-  }, [loadTrack]);
+  }, [clearError, loadTrack]);
 
   const requestResync = useCallback(() => {
     resyncNow('manual');
@@ -1387,6 +1503,8 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     phase,
     reconnecting,
     error,
+    errorKind,
+    errorDetail,
     endedReason,
     hostName,
     selfId: guestIdRef.current,

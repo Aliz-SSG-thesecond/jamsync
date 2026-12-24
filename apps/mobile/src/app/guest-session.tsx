@@ -106,6 +106,7 @@ function GuestSessionView({
     hosts: addresses,
   });
   const [suggestOpen, setSuggestOpen] = useState(false);
+  const [showErrorDetails, setShowErrorDetails] = useState(false);
   const [delayDraft, setDelayDraft] = useState<number | null>(null);
   const displayedDelay = delayDraft ?? engine.outputDelayMs;
   const delayLabel =
@@ -166,6 +167,14 @@ function GuestSessionView({
   }
 
   if (engine.phase === 'error') {
+    const errorTitle =
+      engine.errorKind === 'unreachable'
+        ? "Couldn't reach the host"
+        : engine.errorKind === 'host'
+          ? 'The host returned an error'
+          : engine.errorKind === 'download'
+            ? "Couldn't get the track ready"
+            : "Couldn't join the room";
     return (
       <Screen glow="coral">
         <TopBar title="Listening session" onBack={goJoin} />
@@ -173,10 +182,34 @@ function GuestSessionView({
           <View style={[styles.stateBadge, { backgroundColor: colors.dangerSoft, borderColor: 'rgba(255,100,100,0.3)' }]}>
             <Ionicons name="unlink-outline" size={28} color={colors.danger} />
           </View>
-          <Text style={type.h2}>Couldn&apos;t join the room</Text>
+          <Text style={type.h2}>{errorTitle}</Text>
           <Text style={styles.stateBody}>
-            {engine.error ?? 'The host could not be reached on this network.'}
+            {engine.error ?? 'Make sure both phones are on the same Wi-Fi network and the host session is still open.'}
           </Text>
+          {engine.errorDetail ? (
+            <View style={styles.errorDetailsBox}>
+              <Pressable
+                onPress={() => setShowErrorDetails((open) => !open)}
+                accessibilityRole="button"
+                accessibilityLabel={showErrorDetails ? 'Hide error details' : 'Show error details'}
+                style={styles.errorDetailsToggle}
+              >
+                <Text style={styles.errorDetailsToggleText}>
+                  {showErrorDetails ? 'Hide details' : 'Show details'}
+                </Text>
+                <Ionicons
+                  name={showErrorDetails ? 'chevron-up' : 'chevron-down'}
+                  size={14}
+                  color={colors.muted}
+                />
+              </Pressable>
+              {showErrorDetails ? (
+                <Text style={styles.errorDetails} selectable>
+                  {engine.errorDetail}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
           <View style={styles.stateActions}>
             <Button label="Try again" icon="refresh-outline" onPress={engine.retry} fullWidth />
             <Button label="Find another room" variant="secondary" onPress={goJoin} fullWidth />
@@ -848,6 +881,36 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     maxWidth: 310,
     lineHeight: 22,
+  },
+  errorDetailsBox: {
+    alignItems: 'center',
+    alignSelf: 'stretch',
+    gap: 8,
+  },
+  errorDetailsToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingVertical: 4,
+    paddingHorizontal: 8,
+  },
+  errorDetailsToggleText: {
+    fontFamily: fonts.semibold,
+    fontSize: 12,
+    color: colors.muted,
+  },
+  errorDetails: {
+    fontFamily: fonts.mono,
+    fontSize: 10,
+    lineHeight: 15,
+    color: colors.muted,
+    textAlign: 'center',
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.md,
+    padding: 10,
+    alignSelf: 'stretch',
   },
   stateActions: {
     alignSelf: 'stretch',
