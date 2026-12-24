@@ -136,6 +136,46 @@ class GuestConnectFailure extends Error {
   }
 }
 
+class ConnectBridge {
+  private handler: (isReconnect: boolean) => void = () => undefined;
+
+  call(isReconnect: boolean): void {
+    this.handler(isReconnect);
+  }
+
+  update(handler: (isReconnect: boolean) => void): void {
+    this.handler = handler;
+  }
+}
+
+class SyncControllerHandlers {
+  private seekHandler: (positionMs: number) => void = () => undefined;
+  private rateHandler: (rate: number) => void = () => undefined;
+  private changeHandler: (snapshot: SyncSnapshot) => void = () => undefined;
+
+  readonly onSeek = (positionMs: number): void => {
+    this.seekHandler(positionMs);
+  };
+
+  readonly onRate = (rate: number): void => {
+    this.rateHandler(rate);
+  };
+
+  readonly onChange = (snapshot: SyncSnapshot): void => {
+    this.changeHandler(snapshot);
+  };
+
+  update(handlers: {
+    seek?: (positionMs: number) => void;
+    rate?: (rate: number) => void;
+    change?: (snapshot: SyncSnapshot) => void;
+  }): void {
+    if (handlers.seek) this.seekHandler = handlers.seek;
+    if (handlers.rate) this.rateHandler = handlers.rate;
+    if (handlers.change) this.changeHandler = handlers.change;
+  }
+}
+
 /**
  * Guest-side session: fetch the room over HTTP, download the track locally,
  * join the WebSocket control channel, estimate the host clock, then keep the
@@ -167,6 +207,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
   const [errorKind, setErrorKind] = useState<GuestErrorKind | null>(null);
   const [errorDetail, setErrorDetail] = useState<string | null>(null);
   const [endedReason, setEndedReason] = useState<GuestEndedReason>(null);
+  const [selfId, setSelfId] = useState('');
   const [hostName, setHostName] = useState(routeHostName ?? 'Host');
   const [sessionId, setSessionId] = useState(routeSessionId ?? '');
   const [track, setTrack] = useState<Track | null>(null);
@@ -246,17 +287,15 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
   const tickTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const pendingApplyRef = useRef<PendingApply | null>(null);
 
-  const applySeekRef = useRef<(positionMs: number) => void>(() => undefined);
-  const applyRateRef = useRef<(rate: number) => void>(() => undefined);
+  const [controllerHandlers] = useState(() => new SyncControllerHandlers());
+  const [connectBridge] = useState(() => new ConnectBridge());
   const [controller] = useState(
     () =>
       new SyncController({
         durationMs: 1,
-        onSeek: (target) => applySeekRef.current(target),
-        onRate: (rate) => applyRateRef.current(rate),
-        onChange: (snapshot) => {
-          if (mountedRef.current) setSync(snapshot);
-        },
+        onSeek: controllerHandlers.onSeek,
+        onRate: controllerHandlers.onRate,
+        onChange: controllerHandlers.onChange,
       }),
   );
   const startBurstRef = useRef<(gen: number, afterReason?: ResyncReason | null) => void>(
@@ -266,7 +305,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
 
   /* ------------------------- sync controller -------------------------- */
 
-  applySeekRef.current = useCallback(
+  const applySeek = useCallback(
     (targetMs: number) => {
       const duration = trackRef.current?.durationMs ?? Number.MAX_SAFE_INTEGER;
       const clamped = Math.max(0, Math.min(duration, targetMs));
@@ -311,7 +350,11 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     [player],
   );
 
-  applyRateRef.current = useCallback(
+  useEffect(() => {
+    controllerHandlers.update({ seek: applySeek });
+  }, [applySeek, controllerHandlers]);
+
+  const applyRate = useCallback(
     (rate: number) => {
       try {
         player.setPlaybackRate(rate, 'medium');
@@ -321,6 +364,18 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     },
     [player],
   );
+
+  useEffect(() => {
+    controllerHandlers.update({ rate: applyRate });
+  }, [applyRate, controllerHandlers]);
+
+  useEffect(() => {
+    controllerHandlers.update({
+      change: (snapshot: SyncSnapshot) => {
+        if (mountedRef.current) setSync(snapshot);
+      },
+    });
+  }, [controllerHandlers]);
 
   /* --------------------------- small helpers -------------------------- */
 
@@ -455,7 +510,9 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     },
     [clearBurstTimers, finishBurst, sendPing],
   );
-  startBurstRef.current = startBurst;
+  useEffect(() => {
+    startBurstRef.current = startBurst;
+  }, [startBurst]);
 
   /* ---------------------- background queue downloads ------------------ */
 
@@ -951,10 +1008,10 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
       const delay = Math.min(4_000, 500 * 2 ** Math.min(attempt, 3));
       reconnectTimerRef.current = setTimeout(() => {
         if (endedRef.current || fatalRef.current) return;
-        void connectRef.current(true);
+        connectBridge.call(true);
       }, delay);
     },
-    [reportError],
+    [connectBridge, reportError],
   );
 
   const openSocket = useCallback(
@@ -1260,8 +1317,9 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     ],
   );
 
-  const connectRef = useRef(connect);
-  connectRef.current = connect;
+  useEffect(() => {
+    connectBridge.update(connect);
+  }, [connect, connectBridge]);
 
   /* --------------------------- lifecycle boot ------------------------- */
 
@@ -1283,6 +1341,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         ]);
         if (!alive) return;
         guestIdRef.current = guestId;
+        setSelfId(guestId);
         displayNameRef.current = name.trim() || 'Music lover';
         const delay = quantizeOutputDelayMs(
           savedDelay === null ? OUTPUT_DELAY.defaultMs : Number(savedDelay),
@@ -1449,8 +1508,8 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     } else {
       setPhase('connecting');
     }
-    connectRef.current(false);
-  }, [clearError, loadTrack]);
+    connectBridge.call(false);
+  }, [clearError, connectBridge, loadTrack]);
 
   const requestResync = useCallback(() => {
     resyncNow('manual');
@@ -1507,7 +1566,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     errorDetail,
     endedReason,
     hostName,
-    selfId: guestIdRef.current,
+    selfId,
     sessionId,
     track,
     localTrack,
