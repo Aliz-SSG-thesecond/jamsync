@@ -654,7 +654,7 @@ function describeRequestLine(head: string): string {
   return snippet ? `: ${snippet}` : '';
 }
 
-function parseRequestHead(head: string): ParsedRequest | null {
+export function parseRequestHead(head: string): ParsedRequest | null {
   const lines = head.split('\r\n');
   const requestLine = lines[0];
   if (!requestLine) return null;
@@ -677,10 +677,14 @@ function parseRequestHead(head: string): ParsedRequest | null {
     return null;
   }
   const searchParams: Record<string, string> = {};
-  for (const pair of query.split('&')) {
-    if (!pair) continue;
-    const [key, value = ''] = pair.split('=');
-    if (key) searchParams[decodeURIComponent(key)] = decodeURIComponent(value);
+  try {
+    for (const pair of query.split('&')) {
+      if (!pair) continue;
+      const [key, value = ''] = pair.split('=');
+      if (key) searchParams[decodeURIComponent(key)] = decodeURIComponent(value);
+    }
+  } catch {
+    return null;
   }
   return { method: method.toUpperCase(), pathname, searchParams, headers };
 }
