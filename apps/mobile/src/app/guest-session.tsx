@@ -412,21 +412,51 @@ function GuestSessionView({
             </View>
           ) : (
             <View style={styles.queueList}>
-              {queue.map((item, index) => (
-                <View key={item.id} style={styles.queueRow}>
-                  <Text style={styles.queueIndex}>{String(index + 1).padStart(2, '0')}</Text>
-                  <ArtworkTile color={item.artworkColor} size={44} />
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.queueTitle} numberOfLines={1}>
-                      {item.title}
-                    </Text>
-                    <Text style={styles.queueArtist} numberOfLines={1}>
-                      {item.artist || 'Unknown artist'}
-                      {item.durationMs > 0 ? ` · ${formatTimeLong(item.durationMs)}` : ''}
-                    </Text>
+              {queue.map((item, index) => {
+                const readiness = engine.queueReadiness[item.id];
+                const state = readiness?.state ?? 'queued';
+                const progress = readiness?.progress ?? 0;
+                const pill =
+                  state === 'ready'
+                    ? { label: 'Ready', tone: 'success' as const, icon: 'checkmark-circle' as const }
+                    : state === 'downloading'
+                      ? {
+                          label: `${Math.round(progress * 100)}%`,
+                          tone: 'blue' as const,
+                          icon: 'arrow-down-circle-outline' as const,
+                        }
+                      : state === 'error'
+                        ? { label: 'Failed', tone: 'coral' as const, icon: 'alert-circle-outline' as const }
+                        : { label: 'Queued', tone: 'neutral' as const, icon: 'time-outline' as const };
+                return (
+                  <View key={item.id} style={styles.queueItem}>
+                    <View style={styles.queueRow}>
+                      <Text style={styles.queueIndex}>{String(index + 1).padStart(2, '0')}</Text>
+                      <ArtworkTile color={item.artworkColor} size={44} />
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.queueTitle} numberOfLines={1}>
+                          {item.title}
+                        </Text>
+                        <Text style={styles.queueArtist} numberOfLines={1}>
+                          {item.artist || 'Unknown artist'}
+                          {item.durationMs > 0 ? ` · ${formatTimeLong(item.durationMs)}` : ''}
+                        </Text>
+                      </View>
+                      <Pill label={pill.label} tone={pill.tone} icon={pill.icon} />
+                    </View>
+                    {state === 'downloading' ? (
+                      <View style={styles.queueProgress}>
+                        <ProgressBar progress={progress} height={3} />
+                      </View>
+                    ) : null}
+                    {state === 'error' && readiness?.error ? (
+                      <Text style={styles.queueError} numberOfLines={2}>
+                        Will retry when it starts · {readiness.error}
+                      </Text>
+                    ) : null}
                   </View>
-                </View>
-              ))}
+                );
+              })}
             </View>
           )}
         </View>
@@ -1026,6 +1056,9 @@ const styles = StyleSheet.create({
   queueList: {
     gap: 8,
   },
+  queueItem: {
+    gap: 6,
+  },
   queueRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1035,6 +1068,17 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
     borderRadius: radius.md,
     padding: 8,
+  },
+  queueProgress: {
+    paddingHorizontal: 12,
+    marginTop: -4,
+  },
+  queueError: {
+    fontFamily: fonts.medium,
+    fontSize: 11,
+    lineHeight: 16,
+    color: colors.coral,
+    paddingHorizontal: 12,
   },
   queueIndex: {
     fontFamily: fonts.mono,

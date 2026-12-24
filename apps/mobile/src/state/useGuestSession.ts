@@ -50,6 +50,12 @@ export interface GuestSessionParams {
   hosts?: string[];
 }
 
+export interface QueueTrackReadiness {
+  state: 'queued' | 'downloading' | 'ready' | 'error';
+  progress: number;
+  error?: string;
+}
+
 export interface GuestSessionEngine {
   phase: GuestPhase;
   reconnecting: boolean;
@@ -62,6 +68,7 @@ export interface GuestSessionEngine {
   localTrack: StoredTrack | null;
   hostState: PlaybackState | null;
   queue: Track[];
+  queueReadiness: Record<string, QueueTrackReadiness>;
   guests: Guest[];
   sync: SyncSnapshot;
   downloadProgress: number;
@@ -145,6 +152,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
   const [localTrack, setLocalTrack] = useState<StoredTrack | null>(null);
   const [hostState, setHostState] = useState<PlaybackState | null>(null);
   const [queue, setQueue] = useState<Track[]>([]);
+  const [queueReadiness, setQueueReadiness] = useState<Record<string, QueueTrackReadiness>>({});
   const [guests, setGuests] = useState<Guest[]>([]);
   const [sync, setSync] = useState<SyncSnapshot>(INITIAL_SYNC);
   const [downloadProgress, setDownloadProgress] = useState(0);
@@ -178,6 +186,15 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
   const loadedTrackIdRef = useRef<string | null>(null);
   const hostStateRef = useRef<PlaybackState | null>(null);
   const loadSeqRef = useRef(0);
+  const currentLoadingRef = useRef(false);
+  const currentLoadAbortRef = useRef<AbortController | null>(null);
+  const prefetchAbortRef = useRef<AbortController | null>(null);
+  const prefetchRunRef = useRef<Promise<void> | null>(null);
+  const prefetchGenRef = useRef(0);
+  const prefetchTrackIdRef = useRef<string | null>(null);
+  const queueRef = useRef<Track[]>([]);
+  const readyIdsRef = useRef(new Set<string>());
+  const failedIdsRef = useRef(new Set<string>());
 
   const clockRef = useRef(new ClockSynchronizer(BURST_SIZE));
   const pendingPingsRef = useRef(new Map<string, PendingPing>());
@@ -402,6 +419,136 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
   );
   startBurstRef.current = startBurst;
 
+  /* ---------------------- background queue downloads ------------------ */
+
+  const updateReadiness = useCallback(
+    (trackId: string, readiness: QueueTrackReadiness | null) => {
+      if (!mountedRef.current) return;
+      setQueueReadiness((prev) => {
+        if (readiness === null) {
+          if (!(trackId in prev)) return prev;
+          const next = { ...prev };
+          delete next[trackId];
+          return next;
+        }
+        return { ...prev, [trackId]: readiness };
+      });
+    },
+    [],
+  );
+
+  /**
+   * Stop the background prefetch and wait for it to release the single
+   * download slot. The current track's download always takes priority so two
+   * transfers never compete on a weak hotspot link.
+   */
+  const cancelPrefetchAsync = useCallback(async () => {
+    prefetchGenRef.current += 1;
+    prefetchAbortRef.current?.abort();
+    const running = prefetchRunRef.current;
+    if (running) await running.catch(() => undefined);
+    const abortedId = prefetchTrackIdRef.current;
+    prefetchTrackIdRef.current = null;
+    if (abortedId) {
+      updateReadiness(abortedId, { state: 'queued', progress: 0 });
+    }
+  }, [updateReadiness]);
+
+  const beginPrefetch = useCallback(() => {
+    if (!mountedRef.current || endedRef.current) return;
+    prefetchGenRef.current += 1;
+    const gen = prefetchGenRef.current;
+    prefetchAbortRef.current?.abort();
+    const previous = prefetchRunRef.current;
+    const run = (async () => {
+      if (previous) await previous.catch(() => undefined);
+      while (gen === prefetchGenRef.current && mountedRef.current && !endedRef.current) {
+        if (currentLoadingRef.current) return;
+        const next = queueRef.current.find(
+          (item) =>
+            item.id !== trackRef.current?.id &&
+            !readyIdsRef.current.has(item.id) &&
+            !failedIdsRef.current.has(item.id),
+        );
+        if (!next) return;
+        const controller = new AbortController();
+        prefetchAbortRef.current = controller;
+        prefetchTrackIdRef.current = next.id;
+        updateReadiness(next.id, { state: 'downloading', progress: 0 });
+        logDiagnostic('download', `Background download for "${next.title}"`);
+        try {
+          await ensureTrackDownloaded(
+            next,
+            originRef.current,
+            trackEndpoint(next.id),
+            (progress) => {
+              if (gen !== prefetchGenRef.current || controller.signal.aborted) return;
+              updateReadiness(next.id, {
+                state: 'downloading',
+                progress: Math.max(0, Math.min(1, progress.ratio)),
+              });
+            },
+            controller.signal,
+          );
+          if (controller.signal.aborted || gen !== prefetchGenRef.current) return;
+          readyIdsRef.current.add(next.id);
+          failedIdsRef.current.delete(next.id);
+          updateReadiness(next.id, { state: 'ready', progress: 1 });
+          logDiagnostic('download', `Background download ready "${next.title}"`);
+        } catch (e) {
+          if (controller.signal.aborted || gen !== prefetchGenRef.current) return;
+          const detail = describeError(e);
+          logDiagnostic('download', `Background download failed for "${next.title}"`, detail);
+          failedIdsRef.current.add(next.id);
+          updateReadiness(next.id, { state: 'error', progress: 0, error: detail });
+          // Continue with later queued tracks; this one is retried with
+          // priority if the host actually advances to it.
+        } finally {
+          if (prefetchAbortRef.current === controller) prefetchAbortRef.current = null;
+          if (prefetchTrackIdRef.current === next.id) prefetchTrackIdRef.current = null;
+        }
+      }
+    })();
+    prefetchRunRef.current = run;
+    void run.finally(() => {
+      if (prefetchRunRef.current === run) prefetchRunRef.current = null;
+    });
+  }, [updateReadiness]);
+
+  const updateQueue = useCallback(
+    (tracks: Track[]) => {
+      queueRef.current = tracks;
+      setQueue(tracks);
+      const ids = new Set(tracks.map((item) => item.id));
+      for (const id of [...readyIdsRef.current]) {
+        if (!ids.has(id)) readyIdsRef.current.delete(id);
+      }
+      for (const id of [...failedIdsRef.current]) {
+        if (!ids.has(id)) failedIdsRef.current.delete(id);
+      }
+      setQueueReadiness((prev) => {
+        const next: Record<string, QueueTrackReadiness> = {};
+        for (const item of tracks) {
+          if (readyIdsRef.current.has(item.id)) {
+            next[item.id] = { state: 'ready', progress: 1 };
+          } else if (failedIdsRef.current.has(item.id)) {
+            next[item.id] =
+              prev[item.id]?.state === 'error'
+                ? prev[item.id]!
+                : { state: 'error', progress: 0 };
+          } else {
+            next[item.id] = { state: 'queued', progress: 0 };
+          }
+        }
+        return next;
+      });
+      // Queue edits restart from the new first-needed track, cancelling any
+      // transfer for a track that was removed or is no longer next.
+      beginPrefetch();
+    },
+    [beginPrefetch],
+  );
+
   /* ----------------------------- playback ----------------------------- */
 
   const loadTrack = useCallback(
@@ -412,6 +559,10 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
       const pendingBefore = pendingApplyRef.current;
       pendingApplyRef.current = null;
       loadedTrackIdRef.current = null;
+      currentLoadingRef.current = true;
+      currentLoadAbortRef.current?.abort();
+      const trackAbort = new AbortController();
+      currentLoadAbortRef.current = trackAbort;
       if (seekWaitRef.current) {
         clearInterval(seekWaitRef.current);
         seekWaitRef.current = null;
@@ -419,69 +570,92 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
       try {
         // Stop the previous track right away; the new one may take a moment
         // to transfer over Wi-Fi.
-        player.pause();
-      } catch {
-        // Ignore pause errors while a previous load is in flight.
-      }
-      localTrackRef.current = null;
-      setLocalTrack(null);
-      setDownloadProgress(0);
-      setPhase('downloading');
-      const origin = originRef.current;
-      const trackUrl = `${origin}${trackEndpoint(nextTrack.id)}`;
-      logDiagnostic('download', `Downloading "${nextTrack.title}"`, trackUrl);
-      try {
-        const local = await ensureTrackDownloaded(
-          nextTrack,
-          origin,
-          trackEndpoint(nextTrack.id),
-          (progress) => {
-            if (seq === loadSeqRef.current && mountedRef.current) {
-              setDownloadProgress(progress.ratio);
-            }
-          },
-        );
-        if (seq !== loadSeqRef.current || !mountedRef.current || endedRef.current) return;
-        logDiagnostic('download', `Ready "${nextTrack.title}"`, local.uri);
         try {
           player.pause();
-          player.replace({ uri: local.uri });
-          attachLockScreen(player, nextTrack);
-          player.setPlaybackRate(1, 'medium');
+        } catch {
+          // Ignore pause errors while a previous load is in flight.
+        }
+        localTrackRef.current = null;
+        setLocalTrack(null);
+        setDownloadProgress(0);
+        setPhase('downloading');
+        // The current track outranks queue prefetching; stop the background
+        // transfer and wait until its sockets are released.
+        await cancelPrefetchAsync();
+        if (seq !== loadSeqRef.current || !mountedRef.current || endedRef.current) return;
+        const origin = originRef.current;
+        const trackUrl = `${origin}${trackEndpoint(nextTrack.id)}`;
+        logDiagnostic('download', `Downloading "${nextTrack.title}"`, trackUrl);
+        try {
+          const local = await ensureTrackDownloaded(
+            nextTrack,
+            origin,
+            trackEndpoint(nextTrack.id),
+            (progress) => {
+              if (seq === loadSeqRef.current && mountedRef.current && !trackAbort.signal.aborted) {
+                setDownloadProgress(progress.ratio);
+              }
+            },
+            trackAbort.signal,
+          );
+          if (
+            seq !== loadSeqRef.current ||
+            !mountedRef.current ||
+            endedRef.current ||
+            trackAbort.signal.aborted
+          ) {
+            return;
+          }
+          logDiagnostic('download', `Ready "${nextTrack.title}"`, local.uri);
+          try {
+            player.pause();
+            player.replace({ uri: local.uri });
+            attachLockScreen(player, nextTrack);
+            player.setPlaybackRate(1, 'medium');
+          } catch (e) {
+            setError(e instanceof Error ? e.message : 'Could not open the downloaded track');
+            setPhase('error');
+            fatalRef.current = true;
+            return;
+          }
+          loadedTrackIdRef.current = nextTrack.id;
+          localTrackRef.current = local;
+          setLocalTrack(local);
+          controller.setDurationMs(nextTrack.durationMs || 1);
+          const pending = pendingApplyRef.current ?? pendingBefore;
+          if (pending) {
+            pendingApplyRef.current = pending;
+            setPhase('syncing');
+            flushPending();
+          } else if (hostStateRef.current && burstFinishedRef.current) {
+            // State arrived without a track change notification; line up now.
+            pendingApplyRef.current = {
+              state: hostStateRef.current,
+              reason: everSyncedRef.current ? 'reconnect' : 'start',
+            };
+            flushPending();
+          } else {
+            setPhase('syncing');
+          }
         } catch (e) {
-          setError(e instanceof Error ? e.message : 'Could not open the downloaded track');
+          if (seq !== loadSeqRef.current || !mountedRef.current || trackAbort.signal.aborted) {
+            return;
+          }
+          const detail = describeError(e);
+          logDiagnostic('download', `Download failed for "${nextTrack.title}"`, `${trackUrl}: ${detail}`);
+          setError(`Couldn't download "${nextTrack.title}" from the host: ${detail}`);
           setPhase('error');
-          fatalRef.current = true;
-          return;
         }
-        loadedTrackIdRef.current = nextTrack.id;
-        localTrackRef.current = local;
-        setLocalTrack(local);
-        controller.setDurationMs(nextTrack.durationMs || 1);
-        const pending = pendingApplyRef.current ?? pendingBefore;
-        if (pending) {
-          pendingApplyRef.current = pending;
-          setPhase('syncing');
-          flushPending();
-        } else if (hostStateRef.current && burstFinishedRef.current) {
-          // State arrived without a track change notification; line up now.
-          pendingApplyRef.current = {
-            state: hostStateRef.current,
-            reason: everSyncedRef.current ? 'reconnect' : 'start',
-          };
-          flushPending();
-        } else {
-          setPhase('syncing');
+      } finally {
+        if (currentLoadAbortRef.current === trackAbort) currentLoadAbortRef.current = null;
+        if (seq === loadSeqRef.current) {
+          currentLoadingRef.current = false;
+          // Once the current track is ready, prefetch the upcoming queue.
+          beginPrefetch();
         }
-      } catch (e) {
-        if (seq !== loadSeqRef.current || !mountedRef.current) return;
-        const detail = describeError(e);
-        logDiagnostic('download', `Download failed for "${nextTrack.title}"`, `${trackUrl}: ${detail}`);
-        setError(`Couldn't download "${nextTrack.title}" from the host: ${detail}`);
-        setPhase('error');
       }
     },
-    [controller, flushPending, player],
+    [beginPrefetch, cancelPrefetchAsync, controller, flushPending, player],
   );
 
   const reasonForHostChange = useCallback((reason: HostChangeReason | 'welcome'): ResyncReason => {
@@ -575,7 +749,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
           hostNameRef.current = message.hostName;
           setHostName(message.hostName);
           setGuests(message.guests);
-          setQueue([]);
+          updateQueue([]);
           // Kick off the clock burst first so pongs can land while the track loads.
           startBurst(gen, null);
           if (message.track) {
@@ -610,7 +784,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
           break;
         }
         case 'queue': {
-          setQueue(message.tracks);
+          updateQueue(message.tracks);
           break;
         }
         case 'guests': {
@@ -686,7 +860,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         }
       }
     },
-    [applyIncoming, clearSessionTimers, controller, finishBurst, loadTrack, player, startBurst],
+    [applyIncoming, clearSessionTimers, controller, finishBurst, loadTrack, player, startBurst, updateQueue],
   );
 
   const scheduleReconnect = useCallback(
@@ -1027,6 +1201,11 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         tickTimerRef.current = null;
       }
       pendingPings.clear();
+      prefetchGenRef.current += 1;
+      prefetchAbortRef.current?.abort();
+      prefetchAbortRef.current = null;
+      currentLoadAbortRef.current?.abort();
+      currentLoadAbortRef.current = null;
       if (seekWaitRef.current) {
         clearInterval(seekWaitRef.current);
         seekWaitRef.current = null;
@@ -1173,6 +1352,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     localTrack,
     hostState,
     queue,
+    queueReadiness,
     guests,
     sync,
     downloadProgress,

@@ -157,12 +157,20 @@ export interface DownloadProgress {
   ratio: number;
 }
 
+function abortedError(): Error {
+  const error = new Error('Download was cancelled');
+  error.name = 'AbortError';
+  return error;
+}
+
 export async function downloadTrackFile(
   url: string,
   destination: string,
   onProgress?: (progress: DownloadProgress) => void,
+  signal?: AbortSignal,
 ): Promise<string> {
   await ensureTracksDirectory();
+  if (signal?.aborted) throw abortedError();
   const resumable = FileSystem.createDownloadResumable(url, destination, {}, (event) => {
     const total = event.totalBytesExpectedToWrite || 0;
     onProgress?.({
@@ -171,14 +179,25 @@ export async function downloadTrackFile(
       ratio: total > 0 ? Math.min(1, event.totalBytesWritten / total) : 0,
     });
   });
-  const result = await resumable.downloadAsync();
-  if (!result) {
-    throw new Error(`Download was cancelled before it finished (${url})`);
+  let cancelledByAbort = false;
+  const onAbort = () => {
+    cancelledByAbort = true;
+    void resumable.cancelAsync().catch(() => undefined);
+  };
+  signal?.addEventListener('abort', onAbort);
+  try {
+    const result = await resumable.downloadAsync();
+    if (cancelledByAbort || signal?.aborted) throw abortedError();
+    if (!result) {
+      throw new Error(`Download was cancelled before it finished (${url})`);
+    }
+    if (result.status < 200 || result.status >= 300) {
+      throw new Error(`Download failed with HTTP ${result.status} (${url})`);
+    }
+    return result.uri;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
   }
-  if (result.status < 200 || result.status >= 300) {
-    throw new Error(`Download failed with HTTP ${result.status} (${url})`);
-  }
-  return result.uri;
 }
 
 export async function deleteLocalFile(uri: string): Promise<void> {

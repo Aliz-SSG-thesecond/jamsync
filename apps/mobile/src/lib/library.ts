@@ -10,6 +10,7 @@ import {
   importAudioToLibrary,
   mimeFromExtension,
   extensionFromUri,
+  tracksDirectory,
   verifyTrackFile,
   type DownloadProgress,
 } from './files';
@@ -117,17 +118,37 @@ export async function ensureTrackDownloaded(
   hostUrl: string,
   trackUrlPath: string,
   onProgress?: (progress: DownloadProgress) => void,
+  signal?: AbortSignal,
 ): Promise<StoredTrack> {
   const existing = await getTrackBySha(track.sha256);
-  if (existing) return existing;
+  if (existing) {
+    // Same SHA-256 is already in the library: skip the transfer. Still verify
+    // the local copy (size and hash) so a deleted or corrupted file is fetched
+    // again instead of failing when it is played.
+    if (await verifyTrackFile(existing.uri, track.sizeBytes, track.sha256)) return existing;
+    await dbRemoveTrack(existing.id);
+    await deleteLocalFile(existing.uri);
+  }
+  if (signal?.aborted) {
+    const error = new Error('Download was cancelled');
+    error.name = 'AbortError';
+    throw error;
+  }
 
   const extension = mimeToExtension(track.mimeType);
-  const destination = `${(await import('./files')).tracksDirectory()}${track.sha256}.${extension}`;
+  const destination = `${tracksDirectory()}${track.sha256}.${extension}`;
   let uri: string;
   try {
-    uri = await downloadTrackFile(`${hostUrl}${trackUrlPath}`, destination, onProgress);
+    uri = await downloadTrackFile(`${hostUrl}${trackUrlPath}`, destination, onProgress, signal);
   } catch (error) {
     await deleteLocalFile(destination);
+    throw error;
+  }
+  if (signal?.aborted) {
+    await deleteLocalFile(uri);
+    if (uri !== destination) await deleteLocalFile(destination);
+    const error = new Error('Download was cancelled');
+    error.name = 'AbortError';
     throw error;
   }
   const verified = await verifyTrackFile(uri, track.sizeBytes, track.sha256);
