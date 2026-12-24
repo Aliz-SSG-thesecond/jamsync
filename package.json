@@ -7,7 +7,7 @@
     "apps/*"
   ],
   "scripts": {
-    "test": "npm run test -w @jamsync/core",
+    "test": "npm run test -w @jamsync/core && npm run test -w @jamsync/mobile",
     "typecheck": "npm run typecheck -w @jamsync/core && npm run typecheck -w @jamsync/mobile",
     "lint": "npm run lint -w @jamsync/mobile"
   },
