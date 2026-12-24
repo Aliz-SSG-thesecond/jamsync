@@ -15,6 +15,7 @@ import {
   type Track,
 } from '@jamsync/core';
 
+import { JAMSYNC_BASE_PORT, JAMSYNC_PORT_ATTEMPTS } from './ports';
 import { acceptKey, view, WsConnection, type WsSendable } from './ws';
 
 type Server = InstanceType<typeof TcpSocket.Server>;
@@ -51,8 +52,6 @@ interface Client {
   closed: boolean;
 }
 
-const DEFAULT_PORT = 8765;
-const PORT_ATTEMPTS = 12;
 const CHUNK_SIZE = 128 * 1024;
 
 /**
@@ -95,9 +94,9 @@ export class JamSyncServer {
   /** Start listening. Resolves with the actual bound port. */
   async start(): Promise<number> {
     if (this._port !== null) return this._port;
-    const preferred = this.options.port ?? DEFAULT_PORT;
+    const preferred = this.options.port ?? JAMSYNC_BASE_PORT;
     let lastError: unknown = null;
-    for (let attempt = 0; attempt < PORT_ATTEMPTS; attempt += 1) {
+    for (let attempt = 0; attempt < JAMSYNC_PORT_ATTEMPTS; attempt += 1) {
       const port = preferred + attempt;
       try {
         const bound = await this.listenOnce(port);

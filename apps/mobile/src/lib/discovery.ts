@@ -3,13 +3,13 @@ import Zeroconf, { type Service } from 'react-native-zeroconf';
 import { sessionDescriptorSchema } from '@jamsync/core';
 
 import { isUsableIpv4, getLocalIpv4AddressesAsync } from './localIp';
+import { JAMSYNC_BASE_PORT, JAMSYNC_PORTS } from './server/ports';
 
 export const JAMSYNC_SERVICE_TYPE = 'jamsync';
 export const JAMSYNC_SERVICE_PROTOCOL = 'tcp';
 export const JAMSYNC_SERVICE_DOMAIN = 'local.';
 
 const SUBNET_PROBE_DELAY_MS = 5_000;
-const SUBNET_PROBE_PORT = 8765;
 const SUBNET_PROBE_TIMEOUT_MS = 350;
 const SUBNET_PROBE_CONCURRENCY = 24;
 const SESSION_FETCH_TIMEOUT_MS = 1_500;
@@ -202,11 +202,15 @@ function serviceToHost(service: Service): DiscoveredHost | null {
   };
 }
 
+type JsonFetchOutcome =
+  | { ok: true; value: unknown }
+  | { ok: false; timedOut: boolean };
+
 async function fetchJsonWithTimeout(
   url: string,
   timeoutMs: number,
   controllers: Set<AbortController>,
-): Promise<unknown> {
+): Promise<JsonFetchOutcome> {
   const controller = new AbortController();
   controllers.add(controller);
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -215,51 +219,83 @@ async function fetchJsonWithTimeout(
       signal: controller.signal,
       headers: { Accept: 'application/json' },
     });
-    if (!response.ok) return null;
-    return (await response.json()) as unknown;
+    if (!response.ok) return { ok: false, timedOut: false };
+    return { ok: true, value: (await response.json()) as unknown };
   } catch {
-    return null;
+    return { ok: false, timedOut: controller.signal.aborted };
   } finally {
     clearTimeout(timer);
     controllers.delete(controller);
   }
 }
 
-async function probeHost(
+interface HostProbe {
+  host: DiscoveredHost | null;
+  timedOut: boolean;
+}
+
+async function probeHostAtPort(
   ip: string,
+  port: number,
   controllers: Set<AbortController>,
-): Promise<DiscoveredHost | null> {
-  const baseUrl = `http://${ip}:${SUBNET_PROBE_PORT}`;
+): Promise<HostProbe> {
+  const baseUrl = `http://${ip}:${port}`;
   const health = await fetchJsonWithTimeout(
     `${baseUrl}/health`,
     SUBNET_PROBE_TIMEOUT_MS,
     controllers,
   );
-  if (!health || typeof health !== 'object') return null;
-  const marker = health as { ok?: unknown; app?: unknown };
-  if (marker.ok !== true || marker.app !== 'jamsync') return null;
+  if (!health.ok) return { host: null, timedOut: health.timedOut };
+  if (!health.value || typeof health.value !== 'object') {
+    return { host: null, timedOut: false };
+  }
+  const marker = health.value as { ok?: unknown; app?: unknown };
+  if (marker.ok !== true || marker.app !== 'jamsync') {
+    return { host: null, timedOut: false };
+  }
 
   const descriptor = await fetchJsonWithTimeout(
     `${baseUrl}/session`,
     SESSION_FETCH_TIMEOUT_MS,
     controllers,
   );
-  if (!descriptor) return null;
-  const parsed = sessionDescriptorSchema.safeParse(descriptor);
-  if (!parsed.success) return null;
+  if (!descriptor.ok) return { host: null, timedOut: descriptor.timedOut };
+  const parsed = sessionDescriptorSchema.safeParse(descriptor.value);
+  if (!parsed.success) return { host: null, timedOut: false };
   const summary = parsed.data;
   return {
-    id: summary.id,
-    serviceName: `subnet:${ip}:${summary.port}`,
-    hostName: summary.hostName,
-    host: ip,
-    addresses: [ip],
-    port: summary.port,
-    sessionId: summary.id,
-    token: summary.token || undefined,
-    trackTitle: summary.track?.title || undefined,
-    lastSeenAt: Date.now(),
+    host: {
+      id: summary.id,
+      serviceName: `subnet:${ip}:${summary.port}`,
+      hostName: summary.hostName,
+      host: ip,
+      addresses: [ip],
+      port: summary.port,
+      sessionId: summary.id,
+      token: summary.token || undefined,
+      trackTitle: summary.track?.title || undefined,
+      lastSeenAt: Date.now(),
+    },
+    timedOut: false,
   };
+}
+
+async function probeHost(
+  ip: string,
+  controllers: Set<AbortController>,
+): Promise<DiscoveredHost | null> {
+  const base = await probeHostAtPort(ip, JAMSYNC_BASE_PORT, controllers);
+  if (base.host) return base.host;
+  // A timeout on the default port usually means there is no device at this
+  // address. Skipping the fallbacks there keeps a full /24 sweep fast; a live
+  // host whose default port is closed refuses the connection immediately.
+  if (base.timedOut) return null;
+
+  const fallbackPorts = JAMSYNC_PORTS.filter((port) => port !== JAMSYNC_BASE_PORT);
+  const attempts = await Promise.all(
+    fallbackPorts.map((port) => probeHostAtPort(ip, port, controllers)),
+  );
+  return attempts.find((attempt) => attempt.host)?.host ?? null;
 }
 
 function hostsInLocalSubnets(addresses: string[]): string[] {
@@ -316,8 +352,8 @@ export interface DiscoveryHandle {
  * changes (host found, resolved, or removed).
  *
  * If mDNS fails (common on guest Wi-Fi or client-isolated networks), a
- * one-shot HTTP probe of this phone's local /24 runs after ~5 seconds using
- * the default host port.
+ * one-shot HTTP probe of this phone's local /24 runs after ~5 seconds,
+ * trying every port a host may bind (including the fallback range).
  */
 export function discoverSessions(
   onChange: (hosts: DiscoveredHost[]) => void,
