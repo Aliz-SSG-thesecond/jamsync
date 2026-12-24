@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.util.Log
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -36,6 +37,11 @@ class JamSyncNetworkModule : Module() {
 
   private data class WifiCandidate(val network: Network, val prefixes: Set<String>)
 
+  private data class InterfaceRoles(
+    val stationWifi: Set<String>,
+    val cellular: Set<String>,
+  )
+
   private fun prefix24(value: String?): String? {
     if (value == null) return null
     val parts = value.trim().split(".")
@@ -54,12 +60,60 @@ class JamSyncNetworkModule : Module() {
   }
 
   /**
+   * Asks ConnectivityManager which interfaces belong to cellular networks and
+   * which are managed Wi-Fi station networks. Any remaining Wi-Fi-like
+   * interface (wlan0 while tethering, ap0, swlan0, softap0, ...) is an access
+   * point / hotspot. This avoids depending on vendor interface names and
+   * reliably excludes carrier interfaces such as v4-rmnet_data* or pdp*.
+   */
+  private fun classifyNetworks(manager: ConnectivityManager?): InterfaceRoles {
+    val stationWifi = mutableSetOf<String>()
+    val cellular = mutableSetOf<String>()
+    if (manager == null) return InterfaceRoles(stationWifi, cellular)
+    val networks = try {
+      manager.allNetworks
+    } catch (_: Exception) {
+      emptyArray()
+    }
+    for (network in networks) {
+      try {
+        val capabilities = manager.getNetworkCapabilities(network) ?: continue
+        val properties = manager.getLinkProperties(network) ?: continue
+        val name = properties.interfaceName?.lowercase() ?: continue
+        if (name.isEmpty()) continue
+        if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+          cellular.add(name)
+          continue
+        }
+        if (
+          capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+          !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        ) {
+          val localOnly = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_LOCAL_NETWORK)
+          if (!localOnly) stationWifi.add(name)
+        }
+      } catch (_: Exception) {
+        // Network list can change while iterating; ignore this entry.
+      }
+    }
+    return InterfaceRoles(stationWifi, cellular)
+  }
+
+  private fun interfaceRole(name: String, roles: InterfaceRoles): String? {
+    val lower = name.lowercase()
+    if (lower in roles.cellular) return null
+    if (EXCLUDED_INTERFACE_PREFIXES.any { lower.startsWith(it) }) return null
+    if (lower in roles.stationWifi) return "wifi"
+    if (WIFI_LIKE_INTERFACE.containsMatchIn(lower)) return "hotspot"
+    return "other"
+  }
+
+  /**
    * Pins this process's sockets to the Wi-Fi network that reaches the host,
    * instead of letting Android prefer mobile data. When hostAddresses are
-   * known, a Wi-Fi network sharing a /24 with one of them is preferred so
-   * unrelated Wi-Fi networks (for example Wi-Fi Direct) are not picked. If
-   * there is no suitable Wi-Fi network (for example when this phone is the
-   * hotspot owner), any previous binding is released so local routes work.
+   * known, a Wi-Fi network sharing a /24 with one of them is required so an
+   * unrelated Wi-Fi network (for example Wi-Fi Direct) is never picked.
    */
   private fun bindProcessToWifi(hostAddresses: List<String>): Boolean {
     val manager = connectivityManager() ?: return false
@@ -94,12 +148,21 @@ class JamSyncNetworkModule : Module() {
     val matching = candidates.firstOrNull { candidate ->
       candidate.prefixes.any { hostPrefixes.contains(it) }
     }
-    val active = try {
-      manager.activeNetwork
-    } catch (_: Exception) {
-      null
+    val chosen = if (hostPrefixes.isNotEmpty()) {
+      matching
+    } else {
+      val active = try {
+        manager.activeNetwork
+      } catch (_: Exception) {
+        null
+      }
+      matching ?: candidates.firstOrNull { it.network == active } ?: candidates.first()
     }
-    val chosen = matching ?: candidates.firstOrNull { it.network == active } ?: candidates.first()
+    if (chosen == null) {
+      unbindProcessNetwork()
+      Log.i(TAG, "No Wi-Fi network matched host $hostPrefixes; keeping system routing")
+      return false
+    }
     return try {
       val bound = manager.bindProcessToNetwork(chosen.network)
       if (bound) {
@@ -133,13 +196,11 @@ class JamSyncNetworkModule : Module() {
     } catch (_: Exception) {
       null
     } ?: return result
+    val roles = classifyNetworks(connectivityManager())
 
     for (networkInterface in interfaces) {
       val name = networkInterface.name ?: continue
-      val lower = name.lowercase()
-      if (lower == "lo" || lower.startsWith("rmnet") || lower.startsWith("ccmni") || lower.startsWith("tun")) {
-        continue
-      }
+      val role = interfaceRole(name, roles) ?: continue
       if (!networkInterface.isUp) continue
       val addresses = try {
         networkInterface.inetAddresses
@@ -151,7 +212,13 @@ class JamSyncNetworkModule : Module() {
         if (address.isLoopbackAddress || address.isLinkLocalAddress || address.isAnyLocalAddress || address.isMulticastAddress) continue
         val host = address.hostAddress ?: continue
         if (host.startsWith("127.") || host.startsWith("169.254.")) continue
-        result.add(mapOf("interfaceName" to name, "address" to host))
+        result.add(
+          mapOf(
+            "interfaceName" to name,
+            "address" to host,
+            "role" to role,
+          ),
+        )
       }
     }
     return result
@@ -159,5 +226,24 @@ class JamSyncNetworkModule : Module() {
 
   companion object {
     private const val TAG = "JamSyncNetwork"
+
+    /** Carrier, loopback, tunnel and peer-to-peer interfaces never host LAN traffic. */
+    private val EXCLUDED_INTERFACE_PREFIXES = listOf(
+      "lo",
+      "rmnet",
+      "ccmni",
+      "tun",
+      "pdp",
+      "v4-",
+      "p2p",
+      "dummy",
+      "ifb",
+      "sit",
+      "ip6tnl",
+      "gre",
+      "ppp",
+    )
+
+    private val WIFI_LIKE_INTERFACE = Regex("^(wlan|wifi|ap|swlan|softap|wigig)\\d*$")
   }
 }

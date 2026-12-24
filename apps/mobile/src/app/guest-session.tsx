@@ -14,11 +14,10 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter, type Href } from 'expo-router';
 
-import { OUTPUT_DELAY, formatBytes, formatTime, formatTimeLong, type SyncSnapshot } from '@jamsync/core';
+import { formatBytes, formatTime, formatTimeLong, type SyncSnapshot } from '@jamsync/core';
 
 import { Artwork, ArtworkTile } from '@/components/Artwork';
 import { Button, IconButton } from '@/components/Button';
-import { DelaySlider } from '@/components/DelaySlider';
 import { Radar } from '@/components/Radar';
 import { Screen } from '@/components/Screen';
 import { TopBar } from '@/components/TopBar';
@@ -107,12 +106,6 @@ function GuestSessionView({
   });
   const [suggestOpen, setSuggestOpen] = useState(false);
   const [showErrorDetails, setShowErrorDetails] = useState(false);
-  const [delayDraft, setDelayDraft] = useState<number | null>(null);
-  const displayedDelay = delayDraft ?? engine.outputDelayMs;
-  const delayLabel =
-    displayedDelay === 0
-      ? '0 ms'
-      : `${displayedDelay > 0 ? '+' : '−'}${Math.abs(displayedDelay)} ms`;
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   // Keep the waveform/progress visible on short phones (e.g. 360x640).
   const coverSize = Math.round(
@@ -319,14 +312,7 @@ function GuestSessionView({
       {engine.reconnecting ? (
         <View style={styles.reconnectStrip}>
           <ActivityIndicator size="small" color={colors.amber} />
-          <View style={{ flex: 1, gap: 2 }}>
-            <Text style={styles.reconnectText}>Connection dropped — reconnecting to the host…</Text>
-            {engine.error ? (
-              <Text style={styles.reconnectDetail} numberOfLines={2}>
-                {engine.error}
-              </Text>
-            ) : null}
-          </View>
+          <Text style={styles.reconnectText}>Connection dropped — reconnecting to the host…</Text>
         </View>
       ) : null}
 
@@ -384,47 +370,6 @@ function GuestSessionView({
               Playback is controlled by {engine.hostName}. Your phone plays the local copy and keeps
               itself aligned to the host.
             </Text>
-          </View>
-        ) : null}
-
-        {track ? (
-          <View style={styles.delayCard}>
-            <View style={styles.delayHead}>
-              <View style={{ flex: 1, gap: 2 }}>
-                <Text style={styles.delayTitle}>Headphone delay</Text>
-                <Text style={styles.delayBody}>
-                  Positive values make this phone play ahead to make up for Bluetooth or headphone
-                  lag. Clock sync stays unchanged.
-                </Text>
-              </View>
-              <Pill label={delayLabel} tone={displayedDelay === 0 ? 'neutral' : 'blue'} />
-            </View>
-            <DelaySlider
-              value={engine.outputDelayMs}
-              min={OUTPUT_DELAY.minMs}
-              max={OUTPUT_DELAY.maxMs}
-              step={OUTPUT_DELAY.stepMs}
-              onSlide={setDelayDraft}
-              onCommit={(value) => {
-                setDelayDraft(null);
-                engine.setOutputDelayMs(value);
-              }}
-            />
-            <View style={styles.delayFooter}>
-              <Text style={styles.delayScale}>−500 ms · later</Text>
-              <Button
-                label="Reset"
-                variant="secondary"
-                size="sm"
-                icon="refresh-outline"
-                disabled={displayedDelay === 0}
-                onPress={() => {
-                  setDelayDraft(null);
-                  engine.setOutputDelayMs(0);
-                }}
-              />
-              <Text style={styles.delayScale}>+500 ms · sooner</Text>
-            </View>
           </View>
         ) : null}
 
@@ -500,51 +445,21 @@ function GuestSessionView({
             </View>
           ) : (
             <View style={styles.queueList}>
-              {queue.map((item, index) => {
-                const readiness = engine.queueReadiness[item.id];
-                const state = readiness?.state ?? 'queued';
-                const progress = readiness?.progress ?? 0;
-                const pill =
-                  state === 'ready'
-                    ? { label: 'Ready', tone: 'success' as const, icon: 'checkmark-circle' as const }
-                    : state === 'downloading'
-                      ? {
-                          label: `${Math.round(progress * 100)}%`,
-                          tone: 'blue' as const,
-                          icon: 'arrow-down-circle-outline' as const,
-                        }
-                      : state === 'error'
-                        ? { label: 'Failed', tone: 'coral' as const, icon: 'alert-circle-outline' as const }
-                        : { label: 'Queued', tone: 'neutral' as const, icon: 'time-outline' as const };
-                return (
-                  <View key={item.id} style={styles.queueItem}>
-                    <View style={styles.queueRow}>
-                      <Text style={styles.queueIndex}>{String(index + 1).padStart(2, '0')}</Text>
-                      <ArtworkTile color={item.artworkColor} size={44} />
-                      <View style={{ flex: 1 }}>
-                        <Text style={styles.queueTitle} numberOfLines={1}>
-                          {item.title}
-                        </Text>
-                        <Text style={styles.queueArtist} numberOfLines={1}>
-                          {item.artist || 'Unknown artist'}
-                          {item.durationMs > 0 ? ` · ${formatTimeLong(item.durationMs)}` : ''}
-                        </Text>
-                      </View>
-                      <Pill label={pill.label} tone={pill.tone} icon={pill.icon} />
-                    </View>
-                    {state === 'downloading' ? (
-                      <View style={styles.queueProgress}>
-                        <ProgressBar progress={progress} height={3} />
-                      </View>
-                    ) : null}
-                    {state === 'error' && readiness?.error ? (
-                      <Text style={styles.queueError} numberOfLines={2}>
-                        Will retry when it starts · {readiness.error}
-                      </Text>
-                    ) : null}
+              {queue.map((item, index) => (
+                <View key={item.id} style={styles.queueRow}>
+                  <Text style={styles.queueIndex}>{String(index + 1).padStart(2, '0')}</Text>
+                  <ArtworkTile color={item.artworkColor} size={44} />
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.queueTitle} numberOfLines={1}>
+                      {item.title}
+                    </Text>
+                    <Text style={styles.queueArtist} numberOfLines={1}>
+                      {item.artist || 'Unknown artist'}
+                      {item.durationMs > 0 ? ` · ${formatTimeLong(item.durationMs)}` : ''}
+                    </Text>
                   </View>
-                );
-              })}
+                </View>
+              ))}
             </View>
           )}
         </View>
@@ -992,12 +907,7 @@ const styles = StyleSheet.create({
     fontFamily: fonts.semibold,
     fontSize: 12,
     color: colors.amber,
-  },
-  reconnectDetail: {
-    fontFamily: fonts.mono,
-    fontSize: 10,
-    lineHeight: 14,
-    color: colors.muted,
+    flex: 1,
   },
   content: {
     paddingHorizontal: space.xl,
@@ -1131,41 +1041,6 @@ const styles = StyleSheet.create({
     marginTop: space.md,
     textAlign: 'center',
   },
-  delayCard: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radius.lg,
-    padding: 14,
-    gap: 6,
-  },
-  delayHead: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 10,
-  },
-  delayTitle: {
-    fontFamily: fonts.bold,
-    fontSize: 14,
-    color: colors.text,
-  },
-  delayBody: {
-    fontFamily: fonts.medium,
-    fontSize: 12,
-    lineHeight: 17,
-    color: colors.muted,
-  },
-  delayFooter: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  delayScale: {
-    fontFamily: fonts.mono,
-    fontSize: 10,
-    color: colors.faint,
-  },
   people: {
     gap: 8,
   },
@@ -1214,9 +1089,6 @@ const styles = StyleSheet.create({
   queueList: {
     gap: 8,
   },
-  queueItem: {
-    gap: 6,
-  },
   queueRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1226,17 +1098,6 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
     borderRadius: radius.md,
     padding: 8,
-  },
-  queueProgress: {
-    paddingHorizontal: 12,
-    marginTop: -4,
-  },
-  queueError: {
-    fontFamily: fonts.medium,
-    fontSize: 11,
-    lineHeight: 16,
-    color: colors.coral,
-    paddingHorizontal: 12,
   },
   queueIndex: {
     fontFamily: fonts.mono,
