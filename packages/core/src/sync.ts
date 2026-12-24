@@ -53,6 +53,53 @@ export function positionAtHostTime(
   return state.positionMs + elapsed * state.rate;
 }
 
+/**
+ * User-adjustable output-delay compensation. This is deliberately separate
+ * from the clock offset: the clock estimate stays untouched and only the
+ * playback target shifts by this amount.
+ *
+ * Positive values mean the phone's audio output (for example Bluetooth
+ * headphones) lags behind the host, so the guest plays this many milliseconds
+ * ahead. Negative values make the guest play behind the host.
+ */
+export const OUTPUT_DELAY = {
+  minMs: -500,
+  maxMs: 500,
+  stepMs: 10,
+  defaultMs: 0,
+} as const;
+
+export function clampOutputDelayMs(valueMs: number): number {
+  if (!Number.isFinite(valueMs)) return OUTPUT_DELAY.defaultMs;
+  return Math.min(OUTPUT_DELAY.maxMs, Math.max(OUTPUT_DELAY.minMs, valueMs));
+}
+
+/** Snap a delay value to the slider's 10 ms steps and clamp it to ±500 ms. */
+export function quantizeOutputDelayMs(valueMs: number): number {
+  const clamped = clampOutputDelayMs(valueMs);
+  const stepped =
+    Math.round((clamped - OUTPUT_DELAY.minMs) / OUTPUT_DELAY.stepMs) * OUTPUT_DELAY.stepMs +
+    OUTPUT_DELAY.minMs;
+  return clampOutputDelayMs(stepped);
+}
+
+/** Guest playback target at return time, including output-delay compensation. */
+export function positionAtHostTimeWithOutputDelay(
+  state: PlaybackState,
+  hostNowMs: number,
+  outputDelayMs: number,
+  durationMs?: number,
+): number {
+  const shifted = Math.max(
+    0,
+    positionAtHostTime(state, hostNowMs) + clampOutputDelayMs(outputDelayMs),
+  );
+  if (durationMs !== undefined && durationMs > 0) {
+    return Math.min(durationMs, shifted);
+  }
+  return shifted;
+}
+
 export function isNearEnd(
   positionMs: number,
   durationMs: number,
@@ -163,6 +210,7 @@ export class SyncController {
   private lastActionAt: number | null = null;
   private lastDriftMs = 0;
   private lastTarget = 0;
+  private outputDelayMs = 0;
   private readonly now: () => number;
 
   constructor(private readonly options: SyncControllerOptions) {
@@ -172,6 +220,28 @@ export class SyncController {
   /** Update the track length after a queue change without losing the clock. */
   setDurationMs(durationMs: number): void {
     this.options.durationMs = durationMs;
+  }
+
+  /**
+   * Adjust only the playback target, leaving the measured clock offset alone.
+   * Does not seek by itself; the next tick or an explicit forceResync applies
+   * the new target once so slider changes do not loop resyncs.
+   */
+  setOutputDelayMs(outputDelayMs: number): void {
+    this.outputDelayMs = clampOutputDelayMs(outputDelayMs);
+  }
+
+  getOutputDelayMs(): number {
+    return this.outputDelayMs;
+  }
+
+  private targetAt(hostNowMs: number): number {
+    return positionAtHostTimeWithOutputDelay(
+      this.state as PlaybackState,
+      hostNowMs,
+      this.outputDelayMs,
+      this.options.durationMs,
+    );
   }
 
   setClock(offsetMs: number, rttMs: number): void {
@@ -224,7 +294,7 @@ export class SyncController {
     }
 
     const hostNow = localNow + this.offsetMs;
-    const targetPositionMs = positionAtHostTime(this.state, hostNow);
+    const targetPositionMs = this.targetAt(hostNow);
     const baseRate = this.state.rate;
 
     // If a temporary correction has run its course, put the rate back first.
@@ -308,7 +378,7 @@ export class SyncController {
     }
 
     const hostNow = localNow + this.offsetMs;
-    const targetPositionMs = positionAtHostTime(this.state, hostNow);
+    const targetPositionMs = this.targetAt(hostNow);
     const driftMs = targetPositionMs - actualPositionMs;
 
     if (isNearEnd(actualPositionMs, this.options.durationMs)) {

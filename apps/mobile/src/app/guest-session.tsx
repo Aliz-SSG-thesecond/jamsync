@@ -14,10 +14,11 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter, type Href } from 'expo-router';
 
-import { formatBytes, formatTime, formatTimeLong, type SyncSnapshot } from '@jamsync/core';
+import { OUTPUT_DELAY, formatBytes, formatTime, formatTimeLong, type SyncSnapshot } from '@jamsync/core';
 
 import { Artwork, ArtworkTile } from '@/components/Artwork';
 import { Button, IconButton } from '@/components/Button';
+import { DelaySlider } from '@/components/DelaySlider';
 import { Radar } from '@/components/Radar';
 import { Screen } from '@/components/Screen';
 import { TopBar } from '@/components/TopBar';
@@ -105,6 +106,12 @@ function GuestSessionView({
     hosts: addresses,
   });
   const [suggestOpen, setSuggestOpen] = useState(false);
+  const [delayDraft, setDelayDraft] = useState<number | null>(null);
+  const displayedDelay = delayDraft ?? engine.outputDelayMs;
+  const delayLabel =
+    displayedDelay === 0
+      ? '0 ms'
+      : `${displayedDelay > 0 ? '+' : '−'}${Math.abs(displayedDelay)} ms`;
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   // Keep the waveform/progress visible on short phones (e.g. 360x640).
   const coverSize = Math.round(
@@ -337,6 +344,47 @@ function GuestSessionView({
               Playback is controlled by {engine.hostName}. Your phone plays the local copy and keeps
               itself aligned to the host.
             </Text>
+          </View>
+        ) : null}
+
+        {track ? (
+          <View style={styles.delayCard}>
+            <View style={styles.delayHead}>
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={styles.delayTitle}>Headphone delay</Text>
+                <Text style={styles.delayBody}>
+                  Positive values make this phone play ahead to make up for Bluetooth or headphone
+                  lag. Clock sync stays unchanged.
+                </Text>
+              </View>
+              <Pill label={delayLabel} tone={displayedDelay === 0 ? 'neutral' : 'blue'} />
+            </View>
+            <DelaySlider
+              value={engine.outputDelayMs}
+              min={OUTPUT_DELAY.minMs}
+              max={OUTPUT_DELAY.maxMs}
+              step={OUTPUT_DELAY.stepMs}
+              onSlide={setDelayDraft}
+              onCommit={(value) => {
+                setDelayDraft(null);
+                engine.setOutputDelayMs(value);
+              }}
+            />
+            <View style={styles.delayFooter}>
+              <Text style={styles.delayScale}>−500 ms · later</Text>
+              <Button
+                label="Reset"
+                variant="secondary"
+                size="sm"
+                icon="refresh-outline"
+                disabled={displayedDelay === 0}
+                onPress={() => {
+                  setDelayDraft(null);
+                  engine.setOutputDelayMs(0);
+                }}
+              />
+              <Text style={styles.delayScale}>+500 ms · sooner</Text>
+            </View>
           </View>
         ) : null}
 
@@ -1007,6 +1055,41 @@ const styles = StyleSheet.create({
     color: colors.faint,
     marginTop: space.md,
     textAlign: 'center',
+  },
+  delayCard: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radius.lg,
+    padding: 14,
+    gap: 6,
+  },
+  delayHead: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  delayTitle: {
+    fontFamily: fonts.bold,
+    fontSize: 14,
+    color: colors.text,
+  },
+  delayBody: {
+    fontFamily: fonts.medium,
+    fontSize: 12,
+    lineHeight: 17,
+    color: colors.muted,
+  },
+  delayFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  delayScale: {
+    fontFamily: fonts.mono,
+    fontSize: 10,
+    color: colors.faint,
   },
   people: {
     gap: 8,

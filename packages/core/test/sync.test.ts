@@ -1,5 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
-import { positionAtHostTime, planDriftCorrection, SyncController, SYNC } from '../src/sync';
+import {
+  clampOutputDelayMs,
+  OUTPUT_DELAY,
+  positionAtHostTime,
+  positionAtHostTimeWithOutputDelay,
+  planDriftCorrection,
+  quantizeOutputDelayMs,
+  SyncController,
+  SYNC,
+} from '../src/sync';
 import type { PlaybackState } from '../src/protocol';
 
 const state: PlaybackState = {
@@ -21,6 +30,45 @@ describe('positionAtHostTime', () => {
 
   it('never extrapolates backwards when the clock estimate is stale', () => {
     expect(positionAtHostTime(state, 999_000)).toBe(10_000);
+  });
+});
+
+describe('positionAtHostTimeWithOutputDelay', () => {
+  it('matches the plain host position at zero delay', () => {
+    expect(positionAtHostTimeWithOutputDelay(state, 1_004_500, 0)).toBe(14_500);
+  });
+
+  it('plays ahead for a positive output delay (late headphones)', () => {
+    expect(positionAtHostTimeWithOutputDelay(state, 1_004_500, 150)).toBe(14_650);
+  });
+
+  it('plays behind for a negative output delay', () => {
+    expect(positionAtHostTimeWithOutputDelay(state, 1_004_500, -120)).toBe(14_380);
+  });
+
+  it('keeps the compensation while paused so resume does not re-sync', () => {
+    const paused = { ...state, playing: false };
+    expect(positionAtHostTimeWithOutputDelay(paused, 2_000_000, 150)).toBe(10_150);
+    expect(positionAtHostTimeWithOutputDelay(paused, 2_000_000, -150)).toBe(9_850);
+  });
+
+  it('clamps to the start and end of the track', () => {
+    expect(positionAtHostTimeWithOutputDelay(state, 1_000_000, -200)).toBe(9_800);
+    const nearStart = { ...state, positionMs: 50 };
+    expect(positionAtHostTimeWithOutputDelay(nearStart, 1_000_050, -200)).toBe(0);
+    const nearEnd = { ...state, positionMs: 179_950, epochMs: 1_000_000 };
+    expect(positionAtHostTimeWithOutputDelay(nearEnd, 1_000_050, 200, 180_000)).toBe(180_000);
+  });
+
+  it('clamps and snaps slider values to the 10 ms steps in ±500 ms', () => {
+    expect(OUTPUT_DELAY).toMatchObject({ minMs: -500, maxMs: 500, stepMs: 10 });
+    expect(clampOutputDelayMs(-900)).toBe(-500);
+    expect(clampOutputDelayMs(900)).toBe(500);
+    expect(clampOutputDelayMs(Number.NaN)).toBe(0);
+    expect(quantizeOutputDelayMs(123)).toBe(120);
+    expect(quantizeOutputDelayMs(-124)).toBe(-120);
+    expect(quantizeOutputDelayMs(497)).toBe(500);
+    expect(quantizeOutputDelayMs(-999)).toBe(-500);
   });
 });
 
@@ -140,6 +188,30 @@ describe('SyncController', () => {
     controller.setHostState(state);
     controller.tick(10_000, 1_010_000);
     expect(onSeek).toHaveBeenCalledWith(20_000);
+  });
+
+  it('applies output delay to the target without changing the clock offset', () => {
+    const onSeek = vi.fn();
+    const onRate = vi.fn();
+    const controller = new SyncController({
+      durationMs: 180_000,
+      onSeek,
+      onRate,
+      now: () => 1_004_000,
+    });
+    controller.setClock(0, 20);
+    controller.setHostState(state);
+    controller.setOutputDelayMs(150);
+    // Changing the slider does not seek by itself.
+    expect(onSeek).not.toHaveBeenCalled();
+    expect(controller.getOffsetMs()).toBe(0);
+    controller.forceResync('manual', 14_150, 1_004_000);
+    expect(onSeek).toHaveBeenCalledTimes(1);
+    expect(onSeek).toHaveBeenCalledWith(14_150);
+    expect(controller.getOffsetMs()).toBe(0);
+    // The next tick sees the new target already in place: no extra seek.
+    controller.tick(14_650, 1_004_500);
+    expect(onSeek).toHaveBeenCalledTimes(1);
   });
 
   it('stays unsynced until an offset is known', () => {

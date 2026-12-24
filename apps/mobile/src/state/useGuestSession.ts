@@ -6,11 +6,13 @@ import { useAudioPlayer } from 'expo-audio';
 
 import {
   ClockSynchronizer,
+  OUTPUT_DELAY,
   PROTOCOL_VERSION,
   SyncController,
   makeId,
   parseServerMessage,
-  positionAtHostTime,
+  positionAtHostTimeWithOutputDelay,
+  quantizeOutputDelayMs,
   sessionDescriptorSchema,
   type ClientMessage,
   type Guest,
@@ -24,7 +26,7 @@ import {
 } from '@jamsync/core';
 
 import { attachLockScreen, detachLockScreen } from '@/lib/audio';
-import { getDisplayName, recordJoin, type StoredTrack } from '@/lib/db';
+import { getDisplayName, getSetting, recordJoin, setSetting, type StoredTrack } from '@/lib/db';
 import { describeError, logDiagnostic } from '@/lib/diagnostics';
 import { ensureTrackDownloaded, getOrCreateGuestId } from '@/lib/library';
 import { bindGuestTrafficToWifiAsync, releaseGuestTrafficBindingAsync } from '@/lib/localIp';
@@ -72,6 +74,8 @@ export interface GuestSessionEngine {
   guests: Guest[];
   sync: SyncSnapshot;
   downloadProgress: number;
+  /** User audio-output compensation in ms; separate from the clock offset. */
+  outputDelayMs: number;
   positionMs: number;
   playing: boolean;
   suggestResult: SuggestResult | null;
@@ -80,6 +84,7 @@ export interface GuestSessionEngine {
   requestResync: () => void;
   suggest: (trackId: string) => void;
   clearSuggestResult: () => void;
+  setOutputDelayMs: (delayMs: number) => void;
 }
 
 export interface SuggestResult {
@@ -156,6 +161,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
   const [guests, setGuests] = useState<Guest[]>([]);
   const [sync, setSync] = useState<SyncSnapshot>(INITIAL_SYNC);
   const [downloadProgress, setDownloadProgress] = useState(0);
+  const [outputDelayMs, setOutputDelayMsState] = useState<number>(OUTPUT_DELAY.defaultMs);
   const [positionMs, setPositionMs] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [suggestResult, setSuggestResult] = useState<SuggestResult | null>(null);
@@ -195,6 +201,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
   const queueRef = useRef<Track[]>([]);
   const readyIdsRef = useRef(new Set<string>());
   const failedIdsRef = useRef(new Set<string>());
+  const outputDelayMsRef = useRef<number>(OUTPUT_DELAY.defaultMs);
 
   const clockRef = useRef(new ClockSynchronizer(BURST_SIZE));
   const pendingPingsRef = useRef(new Map<string, PendingPing>());
@@ -1149,13 +1156,20 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
 
     const boot = async () => {
       try {
-        const [guestId, name] = await Promise.all([
+        const [guestId, name, savedDelay] = await Promise.all([
           getOrCreateGuestId(),
           getDisplayName(),
+          getSetting('guestOutputDelayMs'),
         ]);
         if (!alive) return;
         guestIdRef.current = guestId;
         displayNameRef.current = name.trim() || 'Music lover';
+        const delay = quantizeOutputDelayMs(
+          savedDelay === null ? OUTPUT_DELAY.defaultMs : Number(savedDelay),
+        );
+        outputDelayMsRef.current = delay;
+        setOutputDelayMsState(delay);
+        controller.setOutputDelayMs(delay);
         await connect(false);
       } catch (e) {
         if (!alive) return;
@@ -1178,9 +1192,11 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
       const offset = controller.getOffsetMs();
       if (offset !== null && offset !== undefined) {
         const hostNow = now + offset;
-        const target = Math.min(
-          trackRef.current?.durationMs ?? Number.MAX_SAFE_INTEGER,
-          positionAtHostTime(playback, hostNow),
+        const target = positionAtHostTimeWithOutputDelay(
+          playback,
+          hostNow,
+          outputDelayMsRef.current,
+          trackRef.current?.durationMs,
         );
         setPositionMs(target);
       } else {
@@ -1337,6 +1353,28 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
 
   const clearSuggestResult = useCallback(() => setSuggestResult(null), []);
 
+  const setOutputDelayMs = useCallback(
+    (delayMs: number) => {
+      const next = quantizeOutputDelayMs(delayMs);
+      outputDelayMsRef.current = next;
+      setOutputDelayMsState(next);
+      controller.setOutputDelayMs(next);
+      // Persisted as a device preference. expo-audio exposes no reliable
+      // active-output/route identity, so we cannot key this per headset.
+      void setSetting('guestOutputDelayMs', String(next)).catch(() => undefined);
+      const playback = hostStateRef.current;
+      if (
+        playback &&
+        loadedTrackIdRef.current === playback.trackId &&
+        controller.getOffsetMs() !== null
+      ) {
+        // One correction to the new target; no host ping burst or reconnect.
+        controller.forceResync('manual', player.currentTime * 1000, Date.now());
+      }
+    },
+    [controller, player],
+  );
+
   const effectivePosition = hostState && !hostState.playing ? hostState.positionMs : positionMs;
   const effectivePlaying = hostState?.playing ?? playing;
 
@@ -1356,6 +1394,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     guests,
     sync,
     downloadProgress,
+    outputDelayMs,
     positionMs: effectivePosition,
     playing: effectivePlaying,
     suggestResult,
@@ -1364,6 +1403,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     requestResync,
     suggest,
     clearSuggestResult,
+    setOutputDelayMs,
   };
 }
 
