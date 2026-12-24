@@ -286,7 +286,14 @@ function GuestSessionView({
       {engine.reconnecting ? (
         <View style={styles.reconnectStrip}>
           <ActivityIndicator size="small" color={colors.amber} />
-          <Text style={styles.reconnectText}>Connection dropped — reconnecting to the host…</Text>
+          <View style={{ flex: 1, gap: 2 }}>
+            <Text style={styles.reconnectText}>Connection dropped — reconnecting to the host…</Text>
+            {engine.error ? (
+              <Text style={styles.reconnectDetail} numberOfLines={2}>
+                {engine.error}
+              </Text>
+            ) : null}
+          </View>
         </View>
       ) : null}
 
@@ -922,7 +929,12 @@ const styles = StyleSheet.create({
     fontFamily: fonts.semibold,
     fontSize: 12,
     color: colors.amber,
-    flex: 1,
+  },
+  reconnectDetail: {
+    fontFamily: fonts.mono,
+    fontSize: 10,
+    lineHeight: 14,
+    color: colors.muted,
   },
   content: {
     paddingHorizontal: space.xl,

@@ -874,27 +874,25 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     (gen: number) => {
       if (endedRef.current || fatalRef.current || gen !== connGenRef.current) return;
       const attempt = reconnectAttemptRef.current;
-      if (attempt >= MAX_RECONNECT_ATTEMPTS) {
-        const closeInfo = lastSocketCloseRef.current;
-        const socketError = lastSocketErrorRef.current;
-        const detail = [closeInfo ? `WebSocket closed (${closeInfo})` : '', socketError]
-          .filter(Boolean)
-          .join('; ');
-        logDiagnostic('socket', 'Giving up reconnecting', detail || 'no socket detail');
-        setReconnecting(false);
-        setPhase('error');
-        setError(
-          detail
-            ? `Lost the connection to the host (${detail}). They may have ended the session.`
-            : 'Lost the connection to the host. They may have ended the session.',
+      const closeInfo = lastSocketCloseRef.current;
+      const socketError = lastSocketErrorRef.current;
+      const detail = [closeInfo ? `WebSocket closed (${closeInfo})` : '', socketError]
+        .filter(Boolean)
+        .join('; ');
+      if (detail) setError(detail);
+      if (attempt === MAX_RECONNECT_ATTEMPTS) {
+        logDiagnostic(
+          'socket',
+          'Still cannot reach the host; will keep retrying (walk back into range or unlock)',
+          detail || 'no socket detail',
         );
-        void releaseGuestTrafficBindingAsync();
-        return;
       }
       reconnectAttemptRef.current = attempt + 1;
       setReconnecting(true);
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
-      const delay = Math.min(4_000, 500 * 2 ** attempt);
+      // Keep retrying for as long as the session is alive: a guest can be out
+      // of Wi-Fi range for a minute or more and must rejoin automatically.
+      const delay = Math.min(4_000, 500 * 2 ** Math.min(attempt, 3));
       reconnectTimerRef.current = setTimeout(() => {
         if (endedRef.current || fatalRef.current) return;
         void connectRef.current(true);
@@ -1079,10 +1077,15 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
 
   const connect = useCallback(
     async (isReconnect: boolean) => {
+      if (reconnectTimerRef.current) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
       const gen = (connGenRef.current += 1);
       if (!isReconnect) {
         setPhase('connecting');
         setError(null);
+        setReconnecting(false);
       }
       try {
         const hostCandidates = originsRef.current.map(originHost);
@@ -1130,6 +1133,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         );
         if (gen !== connGenRef.current || endedRef.current) return;
         if (isReconnect) {
+          setError(`Reconnect could not reach the host: ${detail}`);
           scheduleReconnect(gen);
         } else {
           setPhase('error');
@@ -1252,6 +1256,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
       if (endedRef.current || fatalRef.current) return;
       if (!wsOpenRef.current) {
         reconnectAttemptRef.current = 0;
+        setReconnecting(true);
         void connect(true);
         return;
       }

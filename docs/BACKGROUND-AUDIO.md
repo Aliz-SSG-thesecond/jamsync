@@ -20,6 +20,7 @@ The whole point of JamSync is that the phones go in a pocket, the screens lock, 
 
 - Audio playback continues — that is the native player, not a JavaScript loop.
 - The WebSocket control channel may be suspended by the OS while the app is backgrounded. That is acceptable: playback continues independently and only a small drift accumulates.
+- If the socket drops while the guest is out of Wi-Fi range or the app is suspended, the guest keeps retrying on a capped backoff instead of giving up. It also reconnects immediately when the app returns to the foreground or the network comes back, as long as the host session is still alive.
 - On returning to the foreground, the guest forces a fresh clock burst and a hard seek (`forceResync('foreground')`). If the app was suspended, it resyncs before the first audible beat.
 - Expected drift while suspended: consumer clock crystals differ by ~20 ppm ≈ 1.2 ms/minute, so a 45-minute set is on the order of 50 ms — inaudible, and corrected on resume anyway.
 
