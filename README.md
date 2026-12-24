@@ -67,14 +67,17 @@ Join payloads (QR / links) are validated by `parseJoinPayload`, which accepts JS
 
 > The session token is a convenience nonce to avoid joining a stale room, not a security boundary. JamSync assumes a trusted local network. Audio is served unencrypted over the LAN by design.
 
+**Anyone on the same local network can join.** There are no accounts, passwords or host approval prompts. The room token is shared through the host's QR code, invite link and mDNS record; any device that can reach the host's LAN address can use it to join and listen. Guests cannot control the host's transport.
+
 ## Getting started
 
 Requirements: Node 20+ (tested on Node 24), npm 10+, JDK 17, Xcode for iOS and/or Android Studio + SDK for Android. You need physical devices to try host/guest together; simulators cannot form a real LAN pair.
 
 ```bash
 npm install
-npm run test         # @jamsync/core unit tests (Vitest)
+npm run test         # @jamsync/core + @jamsync/mobile unit tests (Vitest)
 npm run typecheck    # core + mobile TypeScript, strict mode
+npm run lint         # expo lint (mobile)
 ```
 
 ### Run the mobile app (development build)
@@ -213,8 +216,8 @@ See [`packages/core/README.md`](packages/core/README.md) for API details.
 
 ## Verification status
 
-- `@jamsync/core`: 51 Vitest tests pass (including the 5-guest latency/jitter simulation — p95 drift 35ms with 0 steady-state seeks); strict typecheck and build pass; `dist/` smoke-tested with both `require()` and ESM `import`.
-- `@jamsync/mobile`: strict TypeScript passes; `expo lint` passes with 0 errors (remaining warnings are intentional ref/engine effects in `useGuestSession.ts`); JS export bundles successfully. Android release builds are automated in `.github/workflows/release.yml`; native iOS builds and on-device runtime behavior (TCP sockets, mDNS, audio-session interaction) still need to be verified on physical devices.
+- `@jamsync/core`: 58 Vitest tests pass (including the 5-guest latency/jitter simulation — p95 drift 35ms with 0 steady-state seeks); strict typecheck and build pass; `dist/` smoke-tested with both `require()` and ESM `import`.
+- `@jamsync/mobile`: 15 Vitest tests pass (server request parsing and WebSocket decoding, including Hermes-style `Buffer#subarray` behavior); strict TypeScript passes; `expo lint` passes with 0 errors and 0 warnings; JS export bundles successfully. Android release builds are automated in `.github/workflows/release.yml`; native iOS builds and on-device runtime behavior (TCP sockets, mDNS, audio-session interaction) still need to be verified on physical devices.
 
 ## More docs
 
