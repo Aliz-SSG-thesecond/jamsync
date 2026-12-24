@@ -172,8 +172,11 @@ export async function downloadTrackFile(
     });
   });
   const result = await resumable.downloadAsync();
-  if (!result || result.status < 200 || result.status >= 300) {
-    throw new Error(`Download failed with status ${result?.status ?? 'unknown'}`);
+  if (!result) {
+    throw new Error(`Download was cancelled before it finished (${url})`);
+  }
+  if (result.status < 200 || result.status >= 300) {
+    throw new Error(`Download failed with HTTP ${result.status} (${url})`);
   }
   return result.uri;
 }

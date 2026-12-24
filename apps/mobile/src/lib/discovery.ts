@@ -2,7 +2,7 @@ import Zeroconf, { type Service } from 'react-native-zeroconf';
 
 import { sessionDescriptorSchema } from '@jamsync/core';
 
-import { getLocalIpv4AddressesAsync } from './localIp';
+import { isUsableIpv4, getLocalIpv4AddressesAsync } from './localIp';
 
 export const JAMSYNC_SERVICE_TYPE = 'jamsync';
 export const JAMSYNC_SERVICE_PROTOCOL = 'tcp';
@@ -18,7 +18,10 @@ export interface DiscoveredHost {
   id: string;
   serviceName: string;
   hostName: string;
+  /** Best first guess for connecting. */
   host: string;
+  /** Every IPv4 address the resolver returned, in preference order. */
+  addresses: string[];
   port: number;
   sessionId: string;
   token?: string;
@@ -141,23 +144,56 @@ export function createSessionAdvertiser(): SessionAdvertiser {
   };
 }
 
-function isIpv4(value: string): boolean {
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(value);
+function isPrivateIpv4(value: string): boolean {
+  if (value.startsWith('10.') || value.startsWith('192.168.')) return true;
+  const match = /^172\.(\d{1,3})\./.exec(value);
+  if (!match) return false;
+  const second = Number(match[1]);
+  return second >= 16 && second <= 31;
+}
+
+/**
+ * Android's embedded mDNS resolver reports one resolved event per A record and
+ * can include addresses from every active interface (Wi-Fi, hotspot and even
+ * cellular). Keep every usable candidate so joining can try them all instead
+ * of trusting whichever address arrived first.
+ */
+function ipv4Candidates(service: Service): string[] {
+  const raw: string[] = [...(service.ipv4 ?? []), ...(service.addresses ?? [])];
+  if (service.host) raw.push(service.host);
+  const unique: string[] = [];
+  for (const value of raw) {
+    if (typeof value !== 'string') continue;
+    const candidate = value.trim();
+    if (!isUsableIpv4(candidate) || unique.includes(candidate)) continue;
+    unique.push(candidate);
+  }
+  return [
+    ...unique.filter(isPrivateIpv4),
+    ...unique.filter((address) => !isPrivateIpv4(address)),
+  ];
+}
+
+function mergeAddresses(primary: readonly string[], previous: readonly string[]): string[] {
+  const merged: string[] = [];
+  for (const address of [...primary, ...previous]) {
+    if (address && !merged.includes(address)) merged.push(address);
+  }
+  return merged;
 }
 
 function serviceToHost(service: Service): DiscoveredHost | null {
   const sid = service.txt?.sid;
   if (!sid) return null;
-  const address =
-    service.ipv4.find(isIpv4) ??
-    service.addresses.find(isIpv4) ??
-    (isIpv4(service.host) ? service.host : null);
+  const addresses = ipv4Candidates(service);
+  const address = addresses[0];
   if (!address || !service.port) return null;
   return {
     id: sid,
     serviceName: service.name,
     hostName: service.txt?.name || service.name,
     host: address,
+    addresses,
     port: service.port,
     sessionId: sid,
     token: service.txt?.token || undefined,
@@ -217,6 +253,7 @@ async function probeHost(
     serviceName: `subnet:${ip}:${summary.port}`,
     hostName: summary.hostName,
     host: ip,
+    addresses: [ip],
     port: summary.port,
     sessionId: summary.id,
     token: summary.token || undefined,
@@ -302,7 +339,13 @@ export function discoverSessions(
     const host = serviceToHost(service);
     if (!host) return;
     const previous = hosts.get(host.id);
-    hosts.set(host.id, { ...previous, ...host });
+    const addresses = mergeAddresses(host.addresses, previous?.addresses ?? []);
+    hosts.set(host.id, {
+      ...previous,
+      ...host,
+      host: addresses[0] ?? host.host,
+      addresses,
+    });
     emit();
   });
 

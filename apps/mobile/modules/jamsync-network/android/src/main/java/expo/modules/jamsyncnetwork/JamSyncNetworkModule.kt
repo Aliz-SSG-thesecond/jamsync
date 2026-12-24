@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.util.Log
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.net.Inet4Address
@@ -24,13 +25,24 @@ class JamSyncNetworkModule : Module() {
       listLocalAddresses()
     }
 
-    AsyncFunction("bindToWifiAsync") {
-      bindProcessToWifi()
+    AsyncFunction("bindToWifiAsync") { hostAddresses: List<String> ->
+      bindProcessToWifi(hostAddresses)
     }
 
     AsyncFunction("unbindNetworkAsync") {
       unbindProcessNetwork()
     }
+  }
+
+  private data class WifiCandidate(val network: Network, val prefixes: Set<String>)
+
+  private fun prefix24(value: String?): String? {
+    if (value == null) return null
+    val parts = value.trim().split(".")
+    if (parts.size != 4) return null
+    val numbers = parts.map { it.toIntOrNull() ?: return null }
+    if (numbers.any { it < 0 || it > 255 }) return null
+    return "${numbers[0]}.${numbers[1]}.${numbers[2]}"
   }
 
   private fun connectivityManager(): ConnectivityManager? {
@@ -42,45 +54,65 @@ class JamSyncNetworkModule : Module() {
   }
 
   /**
-   * Pins this process's sockets to the Wi-Fi network that reaches a host
-   * hotspot, instead of letting Android prefer mobile data. If there is no
-   * suitable Wi-Fi network (for example when this phone is the hotspot owner),
-   * any previous binding is released so local routes keep working.
+   * Pins this process's sockets to the Wi-Fi network that reaches the host,
+   * instead of letting Android prefer mobile data. When hostAddresses are
+   * known, a Wi-Fi network sharing a /24 with one of them is preferred so
+   * unrelated Wi-Fi networks (for example Wi-Fi Direct) are not picked. If
+   * there is no suitable Wi-Fi network (for example when this phone is the
+   * hotspot owner), any previous binding is released so local routes work.
    */
-  private fun bindProcessToWifi(): Boolean {
+  private fun bindProcessToWifi(hostAddresses: List<String>): Boolean {
     val manager = connectivityManager() ?: return false
     val networks = try {
       manager.allNetworks
     } catch (_: Exception) {
       emptyArray()
     }
-    val candidates = networks.filter { network ->
+    val candidates = networks.mapNotNull { network ->
       try {
-        val capabilities = manager.getNetworkCapabilities(network) ?: return@filter false
-        if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return@filter false
-        if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@filter false
-        val properties = manager.getLinkProperties(network) ?: return@filter false
-        properties.linkAddresses.any { it.address is Inet4Address && !it.address.isLoopbackAddress }
+        val capabilities = manager.getNetworkCapabilities(network) ?: return@mapNotNull null
+        if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return@mapNotNull null
+        if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@mapNotNull null
+        val properties = manager.getLinkProperties(network) ?: return@mapNotNull null
+        val prefixes = properties.linkAddresses.mapNotNull { link ->
+          val address = link.address as? Inet4Address ?: return@mapNotNull null
+          if (address.isLoopbackAddress || address.isLinkLocalAddress) return@mapNotNull null
+          prefix24(address.hostAddress)
+        }.toSet()
+        if (prefixes.isEmpty()) return@mapNotNull null
+        WifiCandidate(network, prefixes)
       } catch (_: Exception) {
-        false
+        null
       }
     }
     if (candidates.isEmpty()) {
       unbindProcessNetwork()
+      Log.i(TAG, "No Wi-Fi network available for guest binding")
       return false
+    }
+    val hostPrefixes = hostAddresses.mapNotNull { prefix24(it) }.toSet()
+    val matching = candidates.firstOrNull { candidate ->
+      candidate.prefixes.any { hostPrefixes.contains(it) }
     }
     val active = try {
       manager.activeNetwork
     } catch (_: Exception) {
       null
     }
-    val chosen = candidates.firstOrNull { it == active } ?: candidates.first()
+    val chosen = matching ?: candidates.firstOrNull { it.network == active } ?: candidates.first()
     return try {
-      val bound = manager.bindProcessToNetwork(chosen)
-      if (bound) boundNetwork = chosen else boundNetwork = null
+      val bound = manager.bindProcessToNetwork(chosen.network)
+      if (bound) {
+        boundNetwork = chosen.network
+        Log.i(TAG, "Bound to Wi-Fi ${chosen.prefixes} for host $hostPrefixes")
+      } else {
+        boundNetwork = null
+        Log.w(TAG, "bindProcessToNetwork returned false for ${chosen.prefixes}")
+      }
       bound
-    } catch (_: Exception) {
+    } catch (e: Exception) {
       boundNetwork = null
+      Log.w(TAG, "bindProcessToNetwork failed", e)
       false
     }
   }
@@ -123,5 +155,9 @@ class JamSyncNetworkModule : Module() {
       }
     }
     return result
+  }
+
+  companion object {
+    private const val TAG = "JamSyncNetwork"
   }
 }

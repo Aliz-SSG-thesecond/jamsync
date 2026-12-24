@@ -2,6 +2,8 @@ import { Platform } from 'react-native';
 import { requireOptionalNativeModule } from 'expo';
 import { getIpAddressAsync } from 'expo-network';
 
+import { logDiagnostic } from './diagnostics';
+
 export interface LocalAddress {
   interfaceName: string;
   address: string;
@@ -9,7 +11,7 @@ export interface LocalAddress {
 
 interface JamSyncNetworkNativeModule {
   getLocalAddressesAsync(): Promise<LocalAddress[]>;
-  bindToWifiAsync?(): Promise<boolean>;
+  bindToWifiAsync?(hostAddresses?: string[]): Promise<boolean>;
   unbindNetworkAsync?(): Promise<void>;
 }
 
@@ -27,6 +29,12 @@ export function isUsableIpv4(value: string | null | undefined): value is string 
 
 export function isHotspotInterfaceName(name: string): boolean {
   return HOTSPOT_INTERFACE.test(name);
+}
+
+/** First three octets of a usable IPv4 address, or null. */
+export function ipv4Prefix24(value: string | null | undefined): string | null {
+  if (!isUsableIpv4(value)) return null;
+  return value.split('.').slice(0, 3).join('.');
 }
 
 function interfaceRank(name: string): number {
@@ -97,21 +105,47 @@ export async function getHostIpAddressAsync(): Promise<string | null> {
 /**
  * Android only: bind this process's HTTP/WS traffic to the Wi-Fi network used
  * to reach the host, so a phone with mobile data on does not send guest
- * traffic over cellular. Never binds when this phone is sharing a hotspot.
- * Returns true when a Wi-Fi binding is active.
+ * traffic over cellular. When the host address matches this phone's own
+ * hotspot subnet, keep normal routing instead (the host is a client of our
+ * hotspot). Returns true when a Wi-Fi binding is active.
  */
-export async function bindGuestTrafficToWifiAsync(): Promise<boolean> {
+export async function bindGuestTrafficToWifiAsync(
+  hostAddresses: string[] = [],
+): Promise<boolean> {
   if (Platform.OS !== 'android') return false;
+  const native = requireOptionalNativeModule<JamSyncNetworkNativeModule>('JamSyncNetwork');
+  if (!native?.bindToWifiAsync) {
+    logDiagnostic('network', 'Native Wi-Fi binding unavailable; using system default network');
+    return false;
+  }
   try {
-    const native = requireOptionalNativeModule<JamSyncNetworkNativeModule>('JamSyncNetwork');
-    if (!native?.bindToWifiAsync) return false;
-    const candidates = (await native.getLocalAddressesAsync?.()) ?? [];
-    if (candidates.some((item) => isHotspotInterfaceName(item.interfaceName))) {
+    const local = (await native.getLocalAddressesAsync?.()) ?? [];
+    const hotspotPrefixes = new Set(
+      local
+        .filter((item) => isHotspotInterfaceName(item.interfaceName))
+        .map((item) => ipv4Prefix24(item.address))
+        .filter((prefix): prefix is string => prefix !== null),
+    );
+    const hostIsOnOwnHotspot = hostAddresses.some((address) => {
+      const prefix = ipv4Prefix24(address);
+      return prefix !== null && hotspotPrefixes.has(prefix);
+    });
+    if (hostIsOnOwnHotspot) {
       await native.unbindNetworkAsync?.();
+      logDiagnostic('network', "Host is on this phone's hotspot; keeping system routing");
       return false;
     }
-    return await native.bindToWifiAsync();
-  } catch {
+    const bound = await native.bindToWifiAsync(hostAddresses);
+    logDiagnostic(
+      'network',
+      bound
+        ? 'Bound guest traffic to Wi-Fi'
+        : 'No Wi-Fi network matched the host; using system default network',
+      hostAddresses.join(',') || undefined,
+    );
+    return bound;
+  } catch (e) {
+    logDiagnostic('network', 'Wi-Fi binding failed; using system default network', e);
     return false;
   }
 }

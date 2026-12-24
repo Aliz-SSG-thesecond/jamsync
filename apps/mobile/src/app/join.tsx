@@ -27,6 +27,8 @@ export interface GuestRouteParams {
   sessionId?: string;
   token?: string;
   hostName?: string;
+  /** Comma-separated fallback IPv4 addresses resolved by mDNS. */
+  addresses?: string;
 }
 
 export default function JoinScreen() {
@@ -87,6 +89,7 @@ export default function JoinScreen() {
         ...(extra?.sessionId ? { sessionId: extra.sessionId } : {}),
         ...(extra?.token ? { token: extra.token } : {}),
         ...(extra?.hostName ? { hostName: extra.hostName } : {}),
+        ...(extra?.addresses ? { addresses: extra.addresses } : {}),
       },
     } as Href);
   };
@@ -160,7 +163,12 @@ export default function JoinScreen() {
                     connectTo(
                       host.host,
                       host.port,
-                      { sessionId: host.sessionId, token: host.token, hostName: host.hostName },
+                      {
+                        sessionId: host.sessionId,
+                        token: host.token,
+                        hostName: host.hostName,
+                        addresses: host.addresses.join(','),
+                      },
                       host.serviceName,
                     )
                   }

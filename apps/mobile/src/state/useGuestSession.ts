@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, type AppStateStatus } from 'react-native';
 import NetInfo from '@react-native-community/netinfo';
 import * as Crypto from 'expo-crypto';
@@ -18,12 +18,14 @@ import {
   type PlaybackState,
   type ResyncReason,
   type ServerMessage,
+  type SessionDescriptor,
   type SyncSnapshot,
   type Track,
 } from '@jamsync/core';
 
 import { attachLockScreen, detachLockScreen } from '@/lib/audio';
 import { getDisplayName, recordJoin, type StoredTrack } from '@/lib/db';
+import { describeError, logDiagnostic } from '@/lib/diagnostics';
 import { ensureTrackDownloaded, getOrCreateGuestId } from '@/lib/library';
 import { bindGuestTrafficToWifiAsync, releaseGuestTrafficBindingAsync } from '@/lib/localIp';
 import { trackEndpoint } from '@/lib/track';
@@ -44,6 +46,8 @@ export interface GuestSessionParams {
   sessionId?: string;
   token?: string;
   hostName?: string;
+  /** Additional resolved IPv4 addresses for the same host (mDNS A records). */
+  hosts?: string[];
 }
 
 export interface GuestSessionEngine {
@@ -94,6 +98,7 @@ const BURST_GRACE_MS = 900;
 const ONGOING_PING_MS = 12_000;
 const MAX_RECONNECT_ATTEMPTS = 5;
 const TICK_MS = 1_000;
+const SESSION_FETCH_TIMEOUT_MS = 5_000;
 
 const INITIAL_SYNC: SyncSnapshot = {
   status: 'idle',
@@ -111,8 +116,23 @@ const INITIAL_SYNC: SyncSnapshot = {
  * local native player lined up with the host's anchor.
  */
 export function useGuestSession(params: GuestSessionParams): GuestSessionEngine {
-  const { host, port, token: routeToken, hostName: routeHostName, sessionId: routeSessionId } = params;
-  const baseUrl = `http://${host}:${port}`;
+  const {
+    host,
+    port,
+    token: routeToken,
+    hostName: routeHostName,
+    sessionId: routeSessionId,
+    hosts,
+  } = params;
+  const fallbackBaseUrl = `http://${host}:${port}`;
+  const origins = useMemo(() => buildOrigins(host, port, hosts), [host, port, hosts]);
+  const originsRef = useRef(origins);
+  useEffect(() => {
+    originsRef.current = origins;
+  }, [origins]);
+  // The last origin that actually answered /session. Downloads and the
+  // WebSocket use this exact address rather than the first mDNS candidate.
+  const originRef = useRef(origins[0] ?? fallbackBaseUrl);
   const player = useAudioPlayer(null, { updateInterval: 100 });
 
   const [phase, setPhase] = useState<GuestPhase>('connecting');
@@ -143,6 +163,8 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
   const reconnectAttemptRef = useRef(0);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const everSyncedRef = useRef(false);
+  const lastSocketErrorRef = useRef('');
+  const lastSocketCloseRef = useRef('');
 
   const sessionIdRef = useRef(routeSessionId ?? '');
   const tokenRef = useRef(routeToken ?? '');
@@ -405,10 +427,13 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
       setLocalTrack(null);
       setDownloadProgress(0);
       setPhase('downloading');
+      const origin = originRef.current;
+      const trackUrl = `${origin}${trackEndpoint(nextTrack.id)}`;
+      logDiagnostic('download', `Downloading "${nextTrack.title}"`, trackUrl);
       try {
         const local = await ensureTrackDownloaded(
           nextTrack,
-          baseUrl,
+          origin,
           trackEndpoint(nextTrack.id),
           (progress) => {
             if (seq === loadSeqRef.current && mountedRef.current) {
@@ -417,6 +442,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
           },
         );
         if (seq !== loadSeqRef.current || !mountedRef.current || endedRef.current) return;
+        logDiagnostic('download', `Ready "${nextTrack.title}"`, local.uri);
         try {
           player.pause();
           player.replace({ uri: local.uri });
@@ -449,15 +475,13 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         }
       } catch (e) {
         if (seq !== loadSeqRef.current || !mountedRef.current) return;
-        setError(
-          e instanceof Error
-            ? `Couldn't download the track: ${e.message}`
-            : "Couldn't download the track from the host.",
-        );
+        const detail = describeError(e);
+        logDiagnostic('download', `Download failed for "${nextTrack.title}"`, `${trackUrl}: ${detail}`);
+        setError(`Couldn't download "${nextTrack.title}" from the host: ${detail}`);
         setPhase('error');
       }
     },
-    [baseUrl, controller, flushPending, player],
+    [controller, flushPending, player],
   );
 
   const reasonForHostChange = useCallback((reason: HostChangeReason | 'welcome'): ResyncReason => {
@@ -638,10 +662,11 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
           break;
         }
         case 'error': {
+          logDiagnostic('socket', `Host error (${message.code})`, message.message);
           if (message.code === 'unauthorized' || message.code === 'wrong_session') {
             endedRef.current = true;
             fatalRef.current = true;
-            setError(message.message);
+            setError(`${message.message} (${message.code})`);
             setPhase('error');
             setReconnecting(false);
             clearSessionTimers();
@@ -669,9 +694,19 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
       if (endedRef.current || fatalRef.current || gen !== connGenRef.current) return;
       const attempt = reconnectAttemptRef.current;
       if (attempt >= MAX_RECONNECT_ATTEMPTS) {
+        const closeInfo = lastSocketCloseRef.current;
+        const socketError = lastSocketErrorRef.current;
+        const detail = [closeInfo ? `WebSocket closed (${closeInfo})` : '', socketError]
+          .filter(Boolean)
+          .join('; ');
+        logDiagnostic('socket', 'Giving up reconnecting', detail || 'no socket detail');
         setReconnecting(false);
         setPhase('error');
-        setError('Lost the connection to the host. They may have ended the session.');
+        setError(
+          detail
+            ? `Lost the connection to the host (${detail}). They may have ended the session.`
+            : 'Lost the connection to the host. They may have ended the session.',
+        );
         void releaseGuestTrafficBindingAsync();
         return;
       }
@@ -689,11 +724,14 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
 
   const openSocket = useCallback(
     (gen: number) => {
+      const wsUrl = `${originRef.current.replace(/^http/, 'ws')}/ws`;
       let ws: WebSocket;
       try {
-        ws = new WebSocket(`ws://${host}:${port}/ws`);
+        ws = new WebSocket(wsUrl);
       } catch (e) {
-        setError(e instanceof Error ? e.message : 'Could not open the control channel');
+        const detail = describeError(e);
+        logDiagnostic('socket', `Could not open ${wsUrl}`, detail);
+        setError(`Could not open the control channel: ${detail}`);
         setPhase('error');
         return;
       }
@@ -710,6 +748,9 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
           return;
         }
         wsOpenRef.current = true;
+        lastSocketErrorRef.current = '';
+        lastSocketCloseRef.current = '';
+        logDiagnostic('socket', 'Control channel open', wsUrl);
         const hello: ClientMessage = {
           v: PROTOCOL_VERSION,
           type: 'hello',
@@ -738,11 +779,28 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         if (parsed) handleServerMessage(parsed, gen);
       };
 
-      ws.onerror = () => {
+      ws.onerror = (event) => {
+        const detail = (event as { message?: string } | undefined)?.message;
+        const message =
+          detail || (ws.readyState === 3 ? 'connection failed' : `readyState ${ws.readyState}`);
+        lastSocketErrorRef.current = message;
+        logDiagnostic('socket', 'WebSocket error', `${wsUrl}: ${message}`);
         // The close handler owns retry logic.
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
+        const closeEvent = event as { code?: number; reason?: string; wasClean?: boolean } | undefined;
+        const code = typeof closeEvent?.code === 'number' ? closeEvent.code : 0;
+        const reason = typeof closeEvent?.reason === 'string' ? closeEvent.reason : '';
+        const closeInfo = `code ${code}${reason ? `: ${reason}` : ''}${
+          closeEvent?.wasClean === false ? ' (abnormal)' : ''
+        }`;
+        lastSocketCloseRef.current = closeInfo;
+        logDiagnostic(
+          'socket',
+          `WebSocket closed (${closeInfo})`,
+          lastSocketErrorRef.current || wsUrl,
+        );
         if (wsRef.current === ws) {
           wsRef.current = null;
           wsOpenRef.current = false;
@@ -757,26 +815,86 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         scheduleReconnect(gen);
       };
     },
-    [clearBurstTimers, handleServerMessage, host, port, scheduleReconnect],
+    [clearBurstTimers, handleServerMessage, scheduleReconnect],
   );
 
-  const fetchSession = useCallback(async () => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5_000);
-    try {
-      const response = await fetch(`${baseUrl}/session`, {
-        signal: controller.signal,
-        headers: { Accept: 'application/json' },
+  const fetchSessionAt = useCallback(
+    async (origin: string, controller: AbortController): Promise<SessionDescriptor> => {
+      const timer = setTimeout(() => controller.abort(), SESSION_FETCH_TIMEOUT_MS);
+      try {
+        let response: Response;
+        try {
+          response = await fetch(`${origin}/session`, {
+            signal: controller.signal,
+            headers: { Accept: 'application/json' },
+          });
+        } catch (e) {
+          if ((e as { name?: string } | null)?.name === 'AbortError') {
+            throw new Error(`no answer within ${SESSION_FETCH_TIMEOUT_MS / 1000}s`);
+          }
+          throw e;
+        }
+        const text = await response.text();
+        if (!response.ok) {
+          const snippet = text.trim().replace(/\s+/g, ' ').slice(0, 120);
+          throw new Error(`HTTP ${response.status} from /session${snippet ? `: ${snippet}` : ''}`);
+        }
+        let raw: unknown;
+        try {
+          raw = JSON.parse(text) as unknown;
+        } catch {
+          throw new Error('response was not valid JSON');
+        }
+        // The HTTP descriptor is wire data too; validate it before trusting it.
+        const parsed = sessionDescriptorSchema.safeParse(raw);
+        if (!parsed.success) {
+          const issue = parsed.error.issues[0];
+          throw new Error(
+            `unexpected /session response${issue ? ` (${issue.path.join('.') || 'root'}: ${issue.message})` : ''}`,
+          );
+        }
+        return parsed.data;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    [],
+  );
+
+  const resolveSession = useCallback(async (): Promise<{ origin: string; info: SessionDescriptor }> => {
+    const all = originsRef.current.length > 0 ? originsRef.current : [fallbackBaseUrl];
+    const current = originRef.current;
+    const ordered = all.includes(current) ? [current, ...all.filter((origin) => origin !== current)] : all;
+    return new Promise((resolve, reject) => {
+      const controllers = ordered.map(() => new AbortController());
+      const failures: string[] = [];
+      let pending = ordered.length;
+      let settled = false;
+      ordered.forEach((origin, index) => {
+        void fetchSessionAt(origin, controllers[index] as AbortController)
+          .then((info) => {
+            if (settled) return;
+            settled = true;
+            for (const controller of controllers) {
+              try {
+                controller.abort();
+              } catch {
+                // Ignore.
+              }
+            }
+            originRef.current = origin;
+            resolve({ origin, info });
+          })
+          .catch((error: unknown) => {
+            failures[index] = `${origin}/session: ${describeError(error)}`;
+            pending -= 1;
+            if (settled || pending > 0) return;
+            settled = true;
+            reject(new Error(failures.filter(Boolean).join('; ')));
+          });
       });
-      if (!response.ok) throw new Error(`Host answered ${response.status}`);
-      // The HTTP descriptor is wire data too; validate it before trusting it.
-      const parsed = sessionDescriptorSchema.safeParse(await response.json());
-      if (!parsed.success) throw new Error('Unexpected response from host');
-      return parsed.data;
-    } finally {
-      clearTimeout(timer);
-    }
-  }, [baseUrl]);
+    });
+  }, [fallbackBaseUrl, fetchSessionAt]);
 
   const connect = useCallback(
     async (isReconnect: boolean) => {
@@ -786,13 +904,20 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         setError(null);
       }
       try {
-        // On Android, pin guest traffic to Wi-Fi instead of letting the OS
-        // prefer mobile data while the host hotspot has no internet.
-        await bindGuestTrafficToWifiAsync();
+        const hostCandidates = originsRef.current.map(originHost);
+        // On Android, pin guest traffic to the Wi-Fi network matching the host
+        // instead of letting the OS prefer mobile data while the hotspot has
+        // no internet. Failure is non-fatal.
+        await bindGuestTrafficToWifiAsync(hostCandidates);
         if (gen !== connGenRef.current || endedRef.current) return;
-        const info = await fetchSession();
+        const { info } = await resolveSession();
         if (gen !== connGenRef.current || endedRef.current) return;
         if (routeSessionId && info.id !== routeSessionId) {
+          logDiagnostic(
+            'session',
+            'Host is serving a different session than the link expected',
+            `expected ${routeSessionId}, got ${info.id} from ${originRef.current}`,
+          );
           endedRef.current = true;
           setEndedReason('ended');
           setPhase('ended');
@@ -816,20 +941,22 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         }
         openSocket(gen);
       } catch (e) {
+        const detail = describeError(e);
+        logDiagnostic(
+          'session',
+          isReconnect ? 'Reconnect could not reach the host' : 'Join could not reach the host',
+          detail,
+        );
         if (gen !== connGenRef.current || endedRef.current) return;
         if (isReconnect) {
           scheduleReconnect(gen);
         } else {
           setPhase('error');
-          setError(
-            e instanceof Error && e.name === 'AbortError'
-              ? 'The host took too long to answer.'
-              : "Couldn't reach the host. Check that you're on the same Wi-Fi and the session is still open.",
-          );
+          setError(`Couldn't reach the host. ${detail}`);
         }
       }
     },
-    [fetchSession, host, openSocket, port, routeHostName, routeSessionId, routeToken, scheduleReconnect],
+    [openSocket, port, resolveSession, routeHostName, routeSessionId, routeToken, scheduleReconnect, host],
   );
 
   const connectRef = useRef(connect);
@@ -1067,4 +1194,17 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
 function parseServer(raw: unknown): ServerMessage | null {
   const parsed = parseServerMessage(raw);
   return parsed.ok ? parsed.value : null;
+}
+
+function buildOrigins(host: string, port: number, hosts?: string[]): string[] {
+  const names: string[] = [];
+  for (const value of [...(hosts ?? []), host]) {
+    const clean = value.trim();
+    if (clean && !names.includes(clean)) names.push(clean);
+  }
+  return names.map((name) => `http://${name}:${port}`);
+}
+
+function originHost(origin: string): string {
+  return origin.replace(/^https?:\/\//, '').replace(/:\d+$/, '');
 }

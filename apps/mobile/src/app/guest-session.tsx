@@ -38,11 +38,19 @@ export default function GuestSessionScreen() {
     sessionId?: string;
     token?: string;
     hostName?: string;
+    addresses?: string;
   }>();
   const router = useRouter();
   const host = typeof params.host === 'string' ? params.host : '';
   const port = Number(params.port ?? '');
   const valid = host.length > 0 && Number.isFinite(port) && port > 0 && port <= 65535;
+  const addresses =
+    typeof params.addresses === 'string'
+      ? params.addresses
+          .split(',')
+          .map((value) => value.trim())
+          .filter(Boolean)
+      : undefined;
 
   if (!valid) {
     return (
@@ -66,6 +74,7 @@ export default function GuestSessionScreen() {
       sessionId={typeof params.sessionId === 'string' ? params.sessionId : undefined}
       token={typeof params.token === 'string' ? params.token : undefined}
       hostName={typeof params.hostName === 'string' ? params.hostName : undefined}
+      addresses={addresses}
     />
   );
 }
@@ -76,16 +85,25 @@ function GuestSessionView({
   sessionId,
   token,
   hostName,
+  addresses,
 }: {
   host: string;
   port: number;
   sessionId?: string;
   token?: string;
   hostName?: string;
+  addresses?: string[];
 }) {
   const router = useRouter();
   const { tracks } = useApp();
-  const engine = useGuestSession({ host, port, sessionId, token, hostName });
+  const engine = useGuestSession({
+    host,
+    port,
+    sessionId,
+    token,
+    hostName,
+    hosts: addresses,
+  });
   const [suggestOpen, setSuggestOpen] = useState(false);
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   // Keep the waveform/progress visible on short phones (e.g. 360x640).
