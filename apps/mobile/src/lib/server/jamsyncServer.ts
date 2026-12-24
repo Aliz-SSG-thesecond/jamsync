@@ -15,7 +15,7 @@ import {
   type Track,
 } from '@jamsync/core';
 
-import { acceptKey, WsConnection, type WsSendable } from './ws';
+import { acceptKey, view, WsConnection, type WsSendable } from './ws';
 
 type Server = InstanceType<typeof TcpSocket.Server>;
 type Socket = InstanceType<typeof TcpSocket.Socket>;
@@ -242,11 +242,17 @@ export class JamSyncServer {
       if (handledHttp) return;
       handledHttp = true;
 
-      const head = raw.subarray(0, headerEnd).toString('utf8');
-      const remainder = raw.subarray(headerEnd + 4);
+      const head = view(raw, 0, headerEnd).toString('utf8');
+      const remainder = view(raw, headerEnd + 4);
       const request = parseRequestHead(head);
       if (!request) {
-        writeResponse(socket, 400, 'Bad Request', 'text/plain', Buffer.from('Bad request'));
+        writeResponse(
+          socket,
+          400,
+          'Bad Request',
+          'text/plain',
+          Buffer.from(`Bad request${describeRequestLine(head)}`),
+        );
         return;
       }
 
@@ -635,6 +641,18 @@ interface ParsedRequest {
   pathname: string;
   searchParams: Record<string, string>;
   headers: Record<string, string>;
+}
+
+/** Printable snippet of the malformed request line, for diagnosing 400s. */
+function describeRequestLine(head: string): string {
+  const firstLine = head.split('\r\n', 1)[0] ?? '';
+  let snippet = '';
+  for (const character of firstLine) {
+    const code = character.charCodeAt(0);
+    if (code >= 0x20 && code <= 0x7e) snippet += character;
+    if (snippet.length >= 120) break;
+  }
+  return snippet ? `: ${snippet}` : '';
 }
 
 function parseRequestHead(head: string): ParsedRequest | null {

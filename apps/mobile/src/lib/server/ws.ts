@@ -12,6 +12,16 @@ export const OPCODE = {
   pong: 0xa,
 } as const;
 
+/**
+ * A view of `buf` that is still a Buffer. Hermes can return a plain Uint8Array
+ * from Buffer#subarray, whose toString() gives "71,69,84" instead of "GET".
+ */
+export function view(buf: Buffer, start = 0, end = buf.length): Buffer {
+  const from = Math.max(0, Math.min(start, buf.length));
+  const to = Math.max(from, Math.min(end, buf.length));
+  return Buffer.from(buf.buffer as ArrayBuffer, buf.byteOffset + from, to - from);
+}
+
 export interface WsFrame {
   fin: boolean;
   opcode: number;
@@ -106,7 +116,7 @@ export function decodeFrames(input: Buffer | Uint8Array): DecodeResult {
     }
 
     if (buffer.length < offset + 4 + length) break;
-    const mask = buffer.subarray(offset, offset + 4);
+    const mask = view(buffer, offset, offset + 4);
     offset += 4;
     const payload = Buffer.alloc(length);
     for (let index = 0; index < length; index += 1) {
@@ -115,7 +125,7 @@ export function decodeFrames(input: Buffer | Uint8Array): DecodeResult {
     offset += length;
 
     frames.push({ fin, opcode, payload });
-    buffer = buffer.subarray(offset);
+    buffer = view(buffer, offset);
   }
 
   return { frames, rest: Buffer.from(buffer) };
@@ -207,8 +217,8 @@ export class WsConnection {
       case OPCODE.close: {
         const code = frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : 1000;
         const reason =
-          frame.payload.length > 2 ? frame.payload.subarray(2).toString('utf8') : '';
-        this.sendFrame(OPCODE.close, frame.payload.subarray(0, 2));
+          frame.payload.length > 2 ? view(frame.payload, 2).toString('utf8') : '';
+        this.sendFrame(OPCODE.close, view(frame.payload, 0, 2));
         this.closed = true;
         this.handlers.onClose?.(code, reason);
         return;
@@ -254,7 +264,7 @@ export class WsConnection {
 }
 
 function encodeClosePayload(code: number, reason: string): Buffer {
-  const reasonBytes = Buffer.from(reason, 'utf8').subarray(0, 123);
+  const reasonBytes = view(Buffer.from(reason, 'utf8'), 0, 123);
   const payload = Buffer.alloc(2 + reasonBytes.length);
   payload.writeUInt16BE(code, 0);
   reasonBytes.copy(payload, 2);
