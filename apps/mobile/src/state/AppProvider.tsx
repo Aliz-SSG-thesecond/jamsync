@@ -13,7 +13,8 @@ import {
   type StoredTrack,
 } from '@/lib/db';
 import { configureAudio } from '@/lib/audio';
-import { cleanupOrphanImportStagingFiles } from '@/lib/files';
+import { logDiagnostic } from '@/lib/diagnostics';
+import { reconcileLibraryStorage } from '@/lib/files';
 import {
   importTrackDetailed,
   removeTrack as removeStoredTrack,
@@ -106,7 +107,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           listJoinHistory(),
           getSetting('prefetchPolicy'),
         ]);
-        await cleanupOrphanImportStagingFiles();
+        const reconciliation = await reconcileLibraryStorage(
+          loadedTracks.map((track) => track.uri),
+        );
+        if (
+          reconciliation.restoredBackups > 0 ||
+          reconciliation.unregisteredFiles.length > 0 ||
+          reconciliation.unresolvedFiles.length > 0
+        ) {
+          logDiagnostic(
+            'library',
+            'Startup reconciliation completed with items needing attention',
+            {
+              restoredBackups: reconciliation.restoredBackups,
+              unregisteredFiles: reconciliation.unregisteredFiles.length,
+              unresolvedFiles: reconciliation.unresolvedFiles.length,
+            },
+          );
+        }
         if (!alive) return;
         setDisplayNameState(name);
         setTracks(loadedTracks);

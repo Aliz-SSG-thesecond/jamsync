@@ -1,3 +1,5 @@
+import type { TransferMetrics } from './transferMetrics';
+
 /**
  * Pure resumable byte-range downloader.
  *
@@ -118,6 +120,24 @@ export function parseUnsatisfiedRangeTotal(value: string | null): number | null 
   return Number.isSafeInteger(total) ? total : null;
 }
 
+function validateContentLength(
+  response: DownloadResponseLike,
+  expectedLength: number,
+): void {
+  const raw = response.headers.get('content-length');
+  if (raw === null) return;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new DownloadCorruptError(`Host returned an invalid Content-Length header: ${raw}`);
+  }
+  const declared = Number(trimmed);
+  if (!Number.isSafeInteger(declared) || declared !== expectedLength) {
+    throw new DownloadCorruptError(
+      `Host Content-Length ${raw} did not match expected ${expectedLength} bytes`,
+    );
+  }
+}
+
 function toBytes(value: Uint8Array | ArrayBuffer): Uint8Array {
   return value instanceof Uint8Array ? value : new Uint8Array(value);
 }
@@ -174,6 +194,8 @@ export interface ResumableDownloadOptions {
   retryDelayMs?: number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   onRetry?: (info: { attempt: number; error: unknown }) => void;
+  /** Optional guest-side stage metrics for body receive waits and chunks. */
+  metrics?: TransferMetrics;
 }
 
 export interface ResumableDownloadResult {
@@ -201,6 +223,7 @@ export async function downloadWithResume(
     retryDelayMs = 350,
     sleep = defaultSleep,
     onRetry,
+    metrics,
   } = options;
   const attemptsAllowed = Math.max(1, Math.floor(maxAttempts));
   let resumedFrom = 0;
@@ -263,6 +286,18 @@ export async function downloadWithResume(
               );
             }
           }
+          if (expectedBytes > 0) {
+            if (range.total !== null && range.total !== expectedBytes) {
+              throw new DownloadCorruptError(
+                `Host Content-Range total ${range.total} did not match expected ${expectedBytes} bytes`,
+              );
+            }
+            if (range.end !== expectedBytes - 1) {
+              throw new DownloadCorruptError(
+                `Host returned byte range ending at ${range.end}, expected ${expectedBytes - 1}`,
+              );
+            }
+          }
         } else if (response.status === 416) {
           const total = parseUnsatisfiedRangeTotal(response.headers.get('content-range'));
           if (
@@ -286,6 +321,10 @@ export async function downloadWithResume(
           throw new DownloadHttpError(response.status, url);
         }
 
+        if (expectedBytes > 0) {
+          validateContentLength(response, expectedBytes - start);
+        }
+
         const body = response.body;
         if (!body) {
           bodySettled = true;
@@ -302,6 +341,7 @@ export async function downloadWithResume(
         try {
           while (true) {
             if (signal?.aborted) throw new DownloadAbortError();
+            const readStarted = metrics?.now();
             let chunkResult: { done: boolean; value?: Uint8Array | ArrayBuffer };
             try {
               chunkResult = await reader.read();
@@ -316,6 +356,10 @@ export async function downloadWithResume(
             if (!chunkResult.value) continue;
             const chunk = toBytes(chunkResult.value);
             if (chunk.byteLength === 0) continue;
+            if (metrics && readStarted !== undefined) {
+              metrics.record('guestReceive', metrics.now() - readStarted, chunk.byteLength);
+              metrics.markChunk(chunk.byteLength);
+            }
             if (expectedBytes > 0 && received + chunk.byteLength > expectedBytes) {
               throw new DownloadCorruptError(
                 `Host sent more bytes than expected (${received + chunk.byteLength} > ${expectedBytes})`,

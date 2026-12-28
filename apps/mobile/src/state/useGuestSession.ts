@@ -37,6 +37,7 @@ import {
   invalidateCorruptCachedTrack,
 } from '@/lib/library';
 import { bindGuestTrafficToWifiAsync, releaseGuestTrafficBindingAsync } from '@/lib/localIp';
+import { formatTransferMetrics } from '@/lib/transferMetrics';
 import {
   DEFAULT_PREFETCH_POLICY,
   PREFETCH_CONCURRENCY,
@@ -677,6 +678,11 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
                 });
               },
               controller.signal,
+              {
+                traceId: next.sha256,
+                onComplete: (report) =>
+                  logDiagnostic('transfer', formatTransferMetrics(report)),
+              },
             );
             if (controller.signal.aborted || gen !== prefetchGenRef.current) return;
             readyIdsRef.current.add(next.id);
@@ -893,6 +899,11 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
               }
             },
             trackAbort.signal,
+            {
+              traceId: nextTrack.sha256,
+              onComplete: (report) =>
+                logDiagnostic('transfer', formatTransferMetrics(report)),
+            },
           );
           if (
             seq !== loadSeqRef.current ||

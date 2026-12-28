@@ -17,8 +17,10 @@ import {
 } from '@jamsync/core';
 
 import { attachLockScreen, detachLockScreen } from '@/lib/audio';
+import { logDiagnostic } from '@/lib/diagnostics';
 import { createSessionAdvertiser, type SessionAdvertiser } from '@/lib/discovery';
 import { getHostIpAddressAsync } from '@/lib/localIp';
+import { formatTransferMetrics } from '@/lib/transferMetrics';
 import type { StoredTrack } from '@/lib/db';
 import { JamSyncServer, type HostedTrack } from '@/lib/server/jamsyncServer';
 import { toPublicTrack } from '@/lib/track';
@@ -270,6 +272,8 @@ export function useHostSession({
           onGuestsChanged: (next) => {
             if (mountedRef.current) setGuests(next);
           },
+          onTransferMetrics: (report) =>
+            logDiagnostic('transfer', formatTransferMetrics(report)),
           onError: (message) => console.warn('JamSync server:', message),
         });
         serverRef.current = server;

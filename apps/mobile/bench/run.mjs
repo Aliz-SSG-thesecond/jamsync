@@ -4,15 +4,22 @@
  * Scope (honest): this runs on Node.js/Linux against real temporary files and
  * a real local HTTP server that implements Range requests. It exercises the
  * production pure modules (`runImportBatch`, `downloadWithResume`,
- * `planLibraryTransfer`) and mirrors the mobile hash/copy strategy in Node.
- * It does NOT measure native expo-file-system, expo-sqlite, audio decoding, UI
- * frame time, on-device thermal throttling, or Wi-Fi hotspot bandwidth.
+ * `planLibraryTransfer`) and mirrors the mobile hash/copy/download strategy in
+ * Node so that read/write/hash counts and extra verification passes are
+ * visible. It does NOT measure native expo-file-system, expo-sqlite, audio
+ * decoding, UI frame time, on-device thermal throttling, or Wi-Fi/hotspot
+ * bandwidth. In particular, the legacy mirror simulates the per-chunk Base64
+ * bridge and reopen-per-position read pattern from JS; it is not a substitute
+ * for profiling on a phone.
  *
- * Usage: npm run benchmark  (from the repository root)
+ * Usage:
+ *   npm run benchmark                 # optimized production mirrors
+ *   npm run benchmark -- --compare    # also run legacy/baseline mirrors
+ *   JAMSYNC_BENCH_REPS=1 npm run benchmark
  */
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { appendFile, copyFile, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, open, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -21,15 +28,61 @@ import { createRequire } from 'node:module';
 import { runImportBatch } from '../src/lib/importQueue.ts';
 import { planLibraryTransfer } from '../src/lib/manifestSync.ts';
 import { downloadWithResume } from '../src/lib/resumableDownload.ts';
+import {
+  TRACK_STREAM_CHUNK_BYTES,
+  TRACK_STREAM_WRITE_WINDOW,
+} from '../src/lib/server/streamConfig.ts';
+import { TransferMetrics } from '../src/lib/transferMetrics.ts';
 
 const require = createRequire(import.meta.url);
 const { sha256 } = require('js-sha256');
 
-const FILE_SIZE = 2 * 1024 * 1024;
-const CHUNK_SIZE = 1024 * 1024;
-const DOWNLOAD_SIZE = 24 * 1024 * 1024;
+const MIB = 1024 * 1024;
+const CHUNK_SIZE = MIB;
+const WRITE_CHUNK_SIZE = 512 * 1024;
+const IMPORT_CASES = [
+  { sizeMiB: 5, files: 4 },
+  { sizeMiB: 10, files: 4 },
+  { sizeMiB: 50, files: 2 },
+];
+const DOWNLOAD_SIZES_MIB = [5, 10, 50];
+const TRANSPORT_PAYLOAD_MIB = 16;
+const TRANSPORT_CONFIGS = [
+  {
+    name: 'legacy-256KiB-seq-perWriteListeners',
+    chunkKiB: 256,
+    window: 1,
+    perWriteListeners: true,
+  },
+  ...[128, 256, 512, 1024].flatMap((chunkKiB) => [
+    {
+      name: `seq-${chunkKiB}KiB`,
+      chunkKiB,
+      window: 1,
+      perWriteListeners: false,
+      production: chunkKiB * 1024 === TRACK_STREAM_CHUNK_BYTES && TRACK_STREAM_WRITE_WINDOW === 1,
+    },
+    {
+      name: `pipe${TRACK_STREAM_WRITE_WINDOW}-${chunkKiB}KiB`,
+      chunkKiB,
+      window: TRACK_STREAM_WRITE_WINDOW,
+      perWriteListeners: false,
+      production:
+        chunkKiB * 1024 === TRACK_STREAM_CHUNK_BYTES &&
+        TRACK_STREAM_WRITE_WINDOW === TRACK_STREAM_WRITE_WINDOW,
+    },
+  ]),
+].map((config) => ({
+  ...config,
+  production:
+    config.chunkKiB * 1024 === TRACK_STREAM_CHUNK_BYTES &&
+    config.window === TRACK_STREAM_WRITE_WINDOW &&
+    !config.perWriteListeners,
+}));
 const CONCURRENCY = 3;
-const REPS = 3;
+const REPS = Math.max(1, Number(process.env.JAMSYNC_BENCH_REPS ?? 3) || 3);
+const COMPARE =
+  process.argv.includes('--compare') || process.env.JAMSYNC_BENCH_COMPARE === '1';
 
 const root = join(tmpdir(), `jamsync-bench-${process.pid}-${Date.now()}`);
 const pickedDir = join(root, 'picked');
@@ -42,12 +95,54 @@ const nearestRank = (values) => {
 };
 
 const round = (value, digits = 2) => Number(value.toFixed(digits));
+const roundInt = (value) => Math.round(value);
+
+function memorySnapshot() {
+  const usage = process.memoryUsage();
+  return {
+    rssMiB: round(usage.rss / MIB, 1),
+    heapUsedMiB: round(usage.heapUsed / MIB, 1),
+    externalMiB: round(usage.external / MIB, 1),
+    arrayBuffersMiB: round(usage.arrayBuffers / MIB, 1),
+    maxRssMiB: round(process.resourceUsage().maxRSS / 1024, 1),
+  };
+}
+
+function createCounters() {
+  return {
+    opens: 0,
+    readCalls: 0,
+    readBytes: 0,
+    writeCalls: 0,
+    writeBytes: 0,
+    hashCalls: 0,
+    hashBytes: 0,
+    copyCalls: 0,
+    copyBytes: 0,
+    base64Chunks: 0,
+    base64Bytes: 0,
+  };
+}
+
+const counterPerFile = (target) =>
+  Object.fromEntries(Object.entries(target).map(([key, value]) => [key, round(value, 2)]));
+
+function medianCounterValues(runs) {
+  const keys = Object.keys(runs[0].counters);
+  const out = {};
+  for (const key of keys) {
+    out[key] = roundInt(nearestRank(runs.map((run) => run.counters[key])));
+  }
+  return out;
+}
 
 async function makeSources(count, size, dir) {
   await mkdir(dir, { recursive: true });
   // One random base padded per file; every file has distinct SHA-256 content.
   const base = Buffer.allocUnsafe(size);
-  for (let offset = 0; offset < size; offset += 4) base.writeUInt32LE((offset * 2654435761) >>> 0, offset);
+  for (let offset = 0; offset < size; offset += 4) {
+    base.writeUInt32LE((offset * 2654435761) >>> 0, offset);
+  }
   const sources = [];
   for (let index = 0; index < count; index += 1) {
     const payload = Buffer.from(base);
@@ -59,8 +154,10 @@ async function makeSources(count, size, dir) {
   return sources;
 }
 
-async function hashFileNode(uri, totalBytes, signal) {
+/** Read through a sequential handle and hash directly, mirroring FileHandle.readBytes. */
+async function hashFileOptimized(uri, totalBytes, counters, signal) {
   const handle = await open(uri, 'r');
+  counters.opens += 1;
   const hash = sha256.create();
   try {
     let position = 0;
@@ -72,9 +169,19 @@ async function hashFileNode(uri, totalBytes, signal) {
       }
       const length = Math.min(CHUNK_SIZE, totalBytes - position);
       const buffer = Buffer.allocUnsafe(length);
-      const { bytesRead } = await handle.read(buffer, 0, length, position);
+      let bytesRead = 0;
+      while (bytesRead < length) {
+        const result = await handle.read(buffer, bytesRead, length - bytesRead, position + bytesRead);
+        if (result.bytesRead <= 0) break;
+        bytesRead += result.bytesRead;
+      }
       if (bytesRead <= 0) throw new Error('Short read while fingerprinting');
-      hash.update(buffer.subarray(0, bytesRead));
+      counters.readCalls += 1;
+      counters.readBytes += bytesRead;
+      const view = buffer.subarray(0, bytesRead);
+      hash.update(view);
+      counters.hashCalls += 1;
+      counters.hashBytes += bytesRead;
       position += bytesRead;
     }
   } finally {
@@ -83,23 +190,218 @@ async function hashFileNode(uri, totalBytes, signal) {
   return hash.hex();
 }
 
-function makeImportAdapter(destinationDir) {
+/**
+ * Mirror the pre-change legacy reader: reopen the source for every positioned
+ * chunk and pass it through Base64 on the bridge. This does not simulate every
+ * Android content-provider skip cost; it captures extra native opens and
+ * Base64 encode/decode work.
+ */
+async function hashFileLegacyMirror(uri, totalBytes, counters, signal) {
+  const hash = sha256.create();
+  let position = 0;
+  while (position < totalBytes) {
+    if (signal?.aborted) {
+      const error = new Error('Import cancelled');
+      error.name = 'AbortError';
+      throw error;
+    }
+    const length = Math.min(CHUNK_SIZE, totalBytes - position);
+    const handle = await open(uri, 'r');
+    counters.opens += 1;
+    const buffer = Buffer.allocUnsafe(length);
+    let bytesRead = 0;
+    try {
+      while (bytesRead < length) {
+        const result = await handle.read(buffer, bytesRead, length - bytesRead, position + bytesRead);
+        if (result.bytesRead <= 0) break;
+        bytesRead += result.bytesRead;
+      }
+    } finally {
+      await handle.close();
+    }
+    if (bytesRead <= 0) throw new Error('Short read while fingerprinting');
+    counters.readCalls += 1;
+    counters.readBytes += bytesRead;
+    const encoded = buffer.subarray(0, bytesRead).toString('base64');
+    counters.base64Chunks += 1;
+    counters.base64Bytes += bytesRead;
+    const decoded = Buffer.from(encoded, 'base64');
+    hash.update(decoded);
+    counters.hashCalls += 1;
+    counters.hashBytes += bytesRead;
+    position += bytesRead;
+  }
+  return hash.hex();
+}
+
+async function streamCopyFile(source, destination, sizeBytes, counters) {
+  const sourceHandle = await open(source, 'r');
+  counters.opens += 1;
+  const destinationHandle = await open(destination, 'w');
+  counters.opens += 1;
+  try {
+    let position = 0;
+    while (position < sizeBytes) {
+      const length = Math.min(CHUNK_SIZE, sizeBytes - position);
+      const buffer = Buffer.allocUnsafe(length);
+      const { bytesRead } = await sourceHandle.read(buffer, 0, length, position);
+      if (bytesRead <= 0) throw new Error('Short read while copying');
+      counters.readCalls += 1;
+      counters.readBytes += bytesRead;
+      let written = 0;
+      while (written < bytesRead) {
+        const result = await destinationHandle.write(
+          buffer,
+          written,
+          bytesRead - written,
+          position + written,
+        );
+        if (result.bytesWritten <= 0) throw new Error('Short write while copying');
+        written += result.bytesWritten;
+      }
+      counters.writeCalls += 1;
+      counters.writeBytes += bytesRead;
+      position += bytesRead;
+    }
+  } finally {
+    await sourceHandle.close();
+    await destinationHandle.close();
+  }
+  counters.copyCalls += 1;
+  counters.copyBytes += sizeBytes;
+}
+
+async function streamCopyAndHashFile(
+  source,
+  destination,
+  sizeBytes,
+  counters,
+  signal,
+  onProgress,
+) {
+  const sourceHandle = await open(source, 'r');
+  counters.opens += 1;
+  const destinationHandle = await open(destination, 'w');
+  counters.opens += 1;
+  const hash = sha256.create();
+  try {
+    let position = 0;
+    while (position < sizeBytes) {
+      if (signal?.aborted) {
+        const error = new Error('Import cancelled');
+        error.name = 'AbortError';
+        throw error;
+      }
+      const length = Math.min(CHUNK_SIZE, sizeBytes - position);
+      const buffer = Buffer.allocUnsafe(length);
+      const { bytesRead } = await sourceHandle.read(buffer, 0, length, position);
+      if (bytesRead <= 0) throw new Error('Short read while importing');
+      counters.readCalls += 1;
+      counters.readBytes += bytesRead;
+      const view = buffer.subarray(0, bytesRead);
+      const writePromise = (async () => {
+        let written = 0;
+        while (written < bytesRead) {
+          const result = await destinationHandle.write(
+            view,
+            written,
+            bytesRead - written,
+            position + written,
+          );
+          if (result.bytesWritten <= 0) throw new Error('Short write while importing');
+          written += result.bytesWritten;
+        }
+      })();
+      // Overlap JS hashing with the in-flight native write, matching production.
+      hash.update(view);
+      await writePromise;
+      counters.writeCalls += 1;
+      counters.writeBytes += bytesRead;
+      counters.hashCalls += 1;
+      counters.hashBytes += bytesRead;
+      position += bytesRead;
+      onProgress?.(position);
+    }
+  } finally {
+    await sourceHandle.close();
+    await destinationHandle.close();
+  }
+  counters.copyCalls += 1;
+  counters.copyBytes += sizeBytes;
+  return hash.hex();
+}
+
+let benchImportStagingSequence = 0;
+
+function makeImportAdapter(destinationDir, mirror, approach) {
   const known = new Map();
+  const stats = {
+    hashMs: 0,
+    copyMs: 0,
+    singlePassMs: 0,
+    counters: createCounters(),
+  };
   return {
     known,
+    stats,
     async importOne(item, context) {
+      const size = (await stat(item.uri)).size;
+      if (approach === 'singlePass') {
+        context.onPhase('copying', 0);
+        const staging = join(
+          destinationDir,
+          `.import-${process.pid}-${benchImportStagingSequence++}.importing`,
+        );
+        const start = performance.now();
+        const digest = await streamCopyAndHashFile(
+          item.uri,
+          staging,
+          size,
+          stats.counters,
+          context.signal,
+          (bytes) => {
+            if (size > 0) context.onPhase('copying', Math.min(0.99, bytes / size));
+          },
+        );
+        stats.singlePassMs += performance.now() - start;
+        const existing = known.get(digest);
+        if (existing) {
+          await rm(staging, { force: true });
+          return { track: existing, duplicate: true };
+        }
+        const destination = join(destinationDir, `${digest}.mp3`);
+        await rename(staging, destination);
+        context.onPhase('saving', 1);
+        known.set(digest, destination);
+        return { track: destination, duplicate: false };
+      }
+
       context.onPhase('hashing', 0);
-      const info = await stat(item.uri);
-      const digest = await hashFileNode(item.uri, info.size, context.signal);
+      const hashStart = performance.now();
+      const digest =
+        mirror === 'legacy'
+          ? await hashFileLegacyMirror(item.uri, size, stats.counters, context.signal)
+          : await hashFileOptimized(item.uri, size, stats.counters, context.signal);
+      stats.hashMs += performance.now() - hashStart;
       const existing = known.get(digest);
       if (existing) return { track: existing, duplicate: true };
+
       const destination = join(destinationDir, `${digest}.mp3`);
       const staging = `${destination}.importing`;
       context.onPhase('copying', 0);
-      await copyFile(item.uri, staging);
+      const copyStart = performance.now();
+      if (mirror === 'legacy') {
+        // Legacy import used FileSystem.copyAsync, mirrored by native copyFile.
+        await copyFile(item.uri, staging);
+        stats.counters.copyCalls += 1;
+        stats.counters.copyBytes += size;
+      } else {
+        await streamCopyFile(item.uri, staging, size, stats.counters);
+      }
       const copied = await stat(staging);
-      if (copied.size !== info.size) throw new Error('Incomplete import copy');
+      if (copied.size !== size) throw new Error('Incomplete import copy');
       await rename(staging, destination);
+      stats.copyMs += performance.now() - copyStart;
       context.onPhase('saving', 1);
       known.set(digest, destination);
       return { track: destination, duplicate: false };
@@ -107,68 +409,143 @@ function makeImportAdapter(destinationDir) {
   };
 }
 
-async function benchImports() {
-  const out = {};
-  for (const count of [10, 100]) {
-    const sources = await makeSources(count, FILE_SIZE, join(pickedDir, `unique-${count}`));
-    const uniqueTimes = [];
-    for (let rep = 0; rep < REPS; rep += 1) {
-      const dest = join(destDir, `unique-${count}-${rep}`);
-      await mkdir(dest, { recursive: true });
-      const adapter = makeImportAdapter(dest);
-      const start = performance.now();
-      const result = await runImportBatch(
-        sources,
-        (item, context) => adapter.importOne(item, context),
-        { concurrency: CONCURRENCY },
-      );
-      const elapsed = performance.now() - start;
-      if (result.imported.length !== count || result.failures.length > 0) {
-        throw new Error(`Unexpected import result for ${count}`);
-      }
-      uniqueTimes.push(elapsed);
+async function nodeCryptoDigest(uri, totalBytes) {
+  const handle = await open(uri, 'r');
+  const hash = createHash('sha256');
+  try {
+    let position = 0;
+    while (position < totalBytes) {
+      const length = Math.min(CHUNK_SIZE, totalBytes - position);
+      const buffer = Buffer.allocUnsafe(length);
+      const { bytesRead } = await handle.read(buffer, 0, length, position);
+      if (bytesRead <= 0) throw new Error('Short read while seeding digests');
+      hash.update(buffer.subarray(0, bytesRead));
+      position += bytesRead;
     }
-    const uniqueMedian = nearestRank(uniqueTimes);
-
-    const duplicateTimes = [];
-    let lastResult;
-    for (let rep = 0; rep < REPS; rep += 1) {
-      const dest = join(destDir, `duplicate-${count}-${rep}`);
-      await mkdir(dest, { recursive: true });
-      const adapter = makeImportAdapter(dest);
-      // Seed the same SHA-256 set the unique import would have inserted.
-      for (const source of sources) {
-        const info = await stat(source.uri);
-        adapter.known.set(await hashFileNode(source.uri, info.size), 'existing');
-      }
-      const start = performance.now();
-      lastResult = await runImportBatch(
-        sources,
-        (item, context) => adapter.importOne(item, context),
-        { concurrency: CONCURRENCY },
-      );
-      duplicateTimes.push(performance.now() - start);
-    }
-    if (lastResult.imported.length !== 0 || lastResult.duplicates.length !== count) {
-      throw new Error(`Expected duplicate import to skip ${count} files`);
-    }
-    const duplicateMedian = nearestRank(duplicateTimes);
-
-    out[`import${count}`] = {
-      files: count,
-      fileSizeMiB: FILE_SIZE / 1024 / 1024,
-      concurrency: CONCURRENCY,
-      medianMs: round(uniqueMedian),
-      perFileMs: round(uniqueMedian / count),
-      throughputMBps: round((count * FILE_SIZE) / 1024 / 1024 / (uniqueMedian / 1000)),
-      repsMs: uniqueTimes.map((value) => round(value)),
-      duplicateMedianMs: round(duplicateMedian),
-      duplicatePerFileMs: round(duplicateMedian / count),
-      duplicateCopies: 0,
-      duplicateRepsMs: duplicateTimes.map((value) => round(value)),
-    };
+  } finally {
+    await handle.close();
   }
-  return out;
+  return hash.digest('hex');
+}
+
+function summarizeImportRuns(runs, count, fileBytes) {
+  const medianWall = nearestRank(runs.map((run) => run.wallMs));
+  const medianHash = nearestRank(runs.map((run) => run.hashMs));
+  const medianCopy = nearestRank(runs.map((run) => run.copyMs));
+  const medianSinglePass = nearestRank(runs.map((run) => run.singlePassMs ?? 0));
+  const medianCounterValuesForRun = medianCounterValues(runs);
+  const perFileCounters = counterPerFile(
+    Object.fromEntries(
+      Object.entries(medianCounterValuesForRun).map(([key, value]) => [key, value / count]),
+    ),
+  );
+  return {
+    wallMedianMs: round(medianWall),
+    perFileWallMs: round(medianWall / count),
+    throughputMBps: round((count * fileBytes) / MIB / (medianWall / 1000)),
+    stageMsPerFile: {
+      hash: round(medianHash / count),
+      copyAndPromote: round(medianCopy / count),
+      singlePassStreamAndHash: round(medianSinglePass / count),
+    },
+    ioCountersPerFile: perFileCounters,
+    reasoning: {
+      bytesReadPerFile: roundInt(medianCounterValuesForRun.readBytes / count),
+      bytesWrittenPerFile: roundInt(medianCounterValuesForRun.writeBytes / count),
+      bytesHashedPerFile: roundInt(medianCounterValuesForRun.hashBytes / count),
+      bytesCopiedPerFile: roundInt(medianCounterValuesForRun.copyBytes / count),
+    },
+    repsMs: runs.map((run) => round(run.wallMs)),
+  };
+}
+
+async function benchImportMirror(mirror, approach, sources, sizeBytes) {
+  const label = `${mirror}-${approach}`;
+  const uniqueRuns = [];
+  let lastUniqueResult;
+  for (let rep = 0; rep < REPS; rep += 1) {
+    const dest = join(destDir, `${label}-unique-${sizeBytes}-${rep}`);
+    await mkdir(dest, { recursive: true });
+    const adapter = makeImportAdapter(dest, mirror, approach);
+    const start = performance.now();
+    lastUniqueResult = await runImportBatch(
+      sources,
+      (item, context) => adapter.importOne(item, context),
+      { concurrency: CONCURRENCY },
+    );
+    const wallMs = performance.now() - start;
+    if (lastUniqueResult.imported.length !== sources.length || lastUniqueResult.failures.length > 0) {
+      throw new Error(`Unexpected import result for ${label} ${sources.length} files`);
+    }
+    uniqueRuns.push({
+      wallMs,
+      hashMs: adapter.stats.hashMs,
+      copyMs: adapter.stats.copyMs,
+      singlePassMs: adapter.stats.singlePassMs,
+      counters: adapter.stats.counters,
+    });
+  }
+
+  const duplicateRuns = [];
+  let lastDuplicateResult;
+  for (let rep = 0; rep < REPS; rep += 1) {
+    const dest = join(destDir, `${label}-duplicate-${sizeBytes}-${rep}`);
+    await mkdir(dest, { recursive: true });
+    const adapter = makeImportAdapter(dest, mirror, approach);
+    for (const source of sources) {
+      adapter.known.set(await nodeCryptoDigest(source.uri, sizeBytes), 'existing');
+    }
+    const start = performance.now();
+    lastDuplicateResult = await runImportBatch(
+      sources,
+      (item, context) => adapter.importOne(item, context),
+      { concurrency: CONCURRENCY },
+    );
+    const wallMs = performance.now() - start;
+    if (
+      lastDuplicateResult.imported.length !== 0 ||
+      lastDuplicateResult.duplicates.length !== sources.length
+    ) {
+      throw new Error(`Expected duplicate import to skip ${sources.length} files`);
+    }
+    duplicateRuns.push({
+      wallMs,
+      hashMs: adapter.stats.hashMs,
+      copyMs: adapter.stats.copyMs,
+      singlePassMs: adapter.stats.singlePassMs,
+      counters: adapter.stats.counters,
+    });
+  }
+
+  return {
+    unique: summarizeImportRuns(uniqueRuns, sources.length, sizeBytes),
+    duplicate: summarizeImportRuns(duplicateRuns, sources.length, sizeBytes),
+  };
+}
+
+async function benchImports() {
+  const results = {};
+  for (const { sizeMiB, files } of IMPORT_CASES) {
+    const sizeBytes = sizeMiB * MIB;
+    const sources = await makeSources(
+      files,
+      sizeBytes,
+      join(pickedDir, `import-${sizeMiB}MiB`),
+    );
+    const entry = {
+      fileSizeMiB: sizeMiB,
+      files,
+      concurrency: CONCURRENCY,
+      reps: REPS,
+      hashThenCopy: await benchImportMirror('optimized', 'hashFirst', sources, sizeBytes),
+      singlePass: await benchImportMirror('optimized', 'singlePass', sources, sizeBytes),
+      ...(COMPARE
+        ? { legacyMirror: await benchImportMirror('legacy', 'hashFirst', sources, sizeBytes) }
+        : {}),
+    };
+    results[`${sizeMiB}MiB`] = entry;
+  }
+  return results;
 }
 
 function startRangeServer(payload) {
@@ -177,7 +554,7 @@ function startRangeServer(payload) {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
     requests.push({ path: url.pathname, range: request.headers.range ?? null });
     if (url.pathname === '/slow') {
-      const slowPayload = payload.subarray(0, 16 * 1024 * 1024);
+      const slowPayload = payload.subarray(0, 16 * MIB);
       const start = Number(/^bytes=(\d+)-$/.exec(request.headers.range ?? '')?.[1] ?? 0);
       if (start >= slowPayload.length) {
         response.writeHead(416, { 'Content-Range': `bytes */${slowPayload.length}` });
@@ -209,19 +586,29 @@ function startRangeServer(payload) {
       });
       return;
     }
+    let body = payload;
+    if (url.pathname.startsWith('/file/')) {
+      const requestedMiB = Number(url.pathname.slice('/file/'.length));
+      if (!Number.isFinite(requestedMiB) || requestedMiB <= 0) {
+        response.writeHead(404);
+        response.end();
+        return;
+      }
+      body = payload.subarray(0, Math.min(payload.length, requestedMiB * MIB));
+    }
     const start = Number(/^bytes=(\d+)-$/.exec(request.headers.range ?? '')?.[1] ?? 0);
-    if (start >= payload.length) {
-      response.writeHead(416, { 'Content-Range': `bytes */${payload.length}` });
+    if (start >= body.length) {
+      response.writeHead(416, { 'Content-Range': `bytes */${body.length}` });
       response.end();
       return;
     }
     response.writeHead(start > 0 ? 206 : 200, {
-      'Content-Length': String(payload.length - start),
+      'Content-Length': String(body.length - start),
       ...(start > 0
-        ? { 'Content-Range': `bytes ${start}-${payload.length - 1}/${payload.length}` }
+        ? { 'Content-Range': `bytes ${start}-${body.length - 1}/${body.length}` }
         : {}),
     });
-    response.end(payload.subarray(start));
+    response.end(body.subarray(start));
   });
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
@@ -232,98 +619,499 @@ function startRangeServer(payload) {
   });
 }
 
-function nodeFsSink(uri) {
+/**
+ * Mirror the new expo download sink: hash any resumed prefix once on open,
+ * then hash incoming chunks as they are written (512 KiB write coalescing,
+ * direct full-size chunk writes, truncate resets the hash).
+ */
+async function createNodeHashingSink(uri, expectedBytes, counters, metrics) {
+  const info = await stat(uri).catch(() => null);
+  let currentSize = info?.size ?? 0;
+  let hash = sha256.create();
+  if (!info) {
+    await writeFile(uri, new Uint8Array(0));
+  }
+  if (expectedBytes > 0 && currentSize > expectedBytes) {
+    await writeFile(uri, new Uint8Array(0));
+    currentSize = 0;
+  } else if (currentSize > 0) {
+    const readHandle = await open(uri, 'r');
+    counters.opens += 1;
+    try {
+      let position = 0;
+      while (position < currentSize) {
+        const length = Math.min(CHUNK_SIZE, currentSize - position);
+        const buffer = Buffer.allocUnsafe(length);
+        const readStarted = metrics?.now();
+        const { bytesRead } = await readHandle.read(buffer, 0, length, position);
+        if (bytesRead <= 0) throw new Error('Partial download ended while hashing');
+        counters.readCalls += 1;
+        counters.readBytes += bytesRead;
+        if (metrics) {
+          metrics.record('guestResumeRead', metrics.now() - readStarted, bytesRead);
+          metrics.measureSync('guestSha256', bytesRead, () => hash.update(buffer.subarray(0, bytesRead)));
+        } else {
+          hash.update(buffer.subarray(0, bytesRead));
+        }
+        counters.hashCalls += 1;
+        counters.hashBytes += bytesRead;
+        position += bytesRead;
+      }
+    } finally {
+      await readHandle.close();
+    }
+  }
+
+  let handle = await open(uri, 'a');
+  counters.opens += 1;
   let closed = false;
+  const writeBuffer = Buffer.allocUnsafe(WRITE_CHUNK_SIZE);
+  let buffered = 0;
+
+  const writeAndHash = async (bytes) => {
+    const writeBytes = async () => {
+      let written = 0;
+      while (written < bytes.byteLength) {
+        const result = await handle.write(bytes, written, bytes.byteLength - written);
+        if (result.bytesWritten <= 0) throw new Error('Short write in download sink');
+        written += result.bytesWritten;
+      }
+    };
+    if (metrics) {
+      await metrics.measure('guestSinkWrite', bytes.byteLength, writeBytes);
+      metrics.measureSync('guestSha256', bytes.byteLength, () => hash.update(bytes));
+    } else {
+      await writeBytes();
+      hash.update(bytes);
+    }
+    counters.writeCalls += 1;
+    counters.writeBytes += bytes.byteLength;
+    counters.hashCalls += 1;
+    counters.hashBytes += bytes.byteLength;
+    currentSize += bytes.byteLength;
+  };
+
+  const flush = async () => {
+    if (buffered === 0) return;
+    const view = writeBuffer.subarray(0, buffered);
+    await writeAndHash(view);
+    buffered = 0;
+  };
+
   return {
     async size() {
-      try {
-        return (await stat(uri)).size;
-      } catch {
-        return 0;
-      }
+      return currentSize;
     },
     async append(chunk) {
-      if (closed) throw new Error('Sink closed');
-      await appendFile(uri, chunk);
+      if (closed) throw new Error('Download sink is closed');
+      const length = chunk.byteLength;
+      if (length === 0) return;
+      let offset = 0;
+      while (offset < length) {
+        if (buffered === 0 && length - offset >= WRITE_CHUNK_SIZE) {
+          await writeAndHash(chunk.subarray(offset));
+          offset = length;
+          break;
+        }
+        const room = WRITE_CHUNK_SIZE - buffered;
+        const take = Math.min(room, length - offset);
+        writeBuffer.set(chunk.subarray(offset, offset + take), buffered);
+        buffered += take;
+        offset += take;
+        if (buffered >= WRITE_CHUNK_SIZE) await flush();
+      }
     },
     async truncate() {
+      if (closed) return;
+      buffered = 0;
+      await handle.close();
       await writeFile(uri, new Uint8Array(0));
+      handle = await open(uri, 'a');
+      counters.opens += 1;
+      hash = sha256.create();
+      currentSize = 0;
     },
     async close() {
+      if (closed) return;
       closed = true;
+      try {
+        await flush();
+      } finally {
+        await handle.close();
+      }
+    },
+    digest() {
+      return hash.hex();
+    },
+  };
+}
+
+/** Plain baseline sink: write only, no incremental hash. */
+async function createNodePlainSink(uri, counters) {
+  const info = await stat(uri).catch(() => null);
+  let currentSize = info?.size ?? 0;
+  if (!info) await writeFile(uri, new Uint8Array(0));
+  let handle = await open(uri, 'a');
+  counters.opens += 1;
+  let closed = false;
+  const writeBuffer = Buffer.allocUnsafe(WRITE_CHUNK_SIZE);
+  let buffered = 0;
+
+  const write = async (bytes) => {
+    let written = 0;
+    while (written < bytes.byteLength) {
+      const result = await handle.write(bytes, written, bytes.byteLength - written);
+      if (result.bytesWritten <= 0) throw new Error('Short write in download sink');
+      written += result.bytesWritten;
+    }
+    counters.writeCalls += 1;
+    counters.writeBytes += bytes.byteLength;
+    currentSize += bytes.byteLength;
+  };
+
+  const flush = async () => {
+    if (buffered === 0) return;
+    await write(writeBuffer.subarray(0, buffered));
+    buffered = 0;
+  };
+
+  return {
+    async size() {
+      return currentSize;
+    },
+    async append(chunk) {
+      if (closed) throw new Error('Download sink is closed');
+      const length = chunk.byteLength;
+      if (length === 0) return;
+      let offset = 0;
+      while (offset < length) {
+        if (buffered === 0 && length - offset >= WRITE_CHUNK_SIZE) {
+          await write(chunk.subarray(offset));
+          offset = length;
+          break;
+        }
+        const room = WRITE_CHUNK_SIZE - buffered;
+        const take = Math.min(room, length - offset);
+        writeBuffer.set(chunk.subarray(offset, offset + take), buffered);
+        buffered += take;
+        offset += take;
+        if (buffered >= WRITE_CHUNK_SIZE) await flush();
+      }
+    },
+    async truncate() {
+      if (closed) return;
+      buffered = 0;
+      await handle.close();
+      await writeFile(uri, new Uint8Array(0));
+      handle = await open(uri, 'a');
+      counters.opens += 1;
+      currentSize = 0;
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      try {
+        await flush();
+      } finally {
+        await handle.close();
+      }
+    },
+  };
+}
+
+function summarizeMetricsSnapshots(snapshots) {
+  const valid = snapshots.filter(Boolean);
+  if (valid.length === 0) return null;
+  const stageNames = [
+    ...new Set(valid.flatMap((snapshot) => Object.keys(snapshot.stages))),
+  ].sort();
+  const stages = {};
+  for (const stage of stageNames) {
+    const withStage = valid.filter((snapshot) => snapshot.stages[stage]);
+    stages[stage] = {
+      medianTotalMs: round(
+        nearestRank(withStage.map((snapshot) => snapshot.stages[stage].totalMs)),
+        3,
+      ),
+      medianMaxMs: round(
+        nearestRank(withStage.map((snapshot) => snapshot.stages[stage].maxMs)),
+        3,
+      ),
+      medianCount: roundInt(
+        nearestRank(withStage.map((snapshot) => snapshot.stages[stage].count)),
+      ),
+      bytes: roundInt(nearestRank(withStage.map((snapshot) => snapshot.stages[stage].bytes))),
+    };
+  }
+  return {
+    medianTotalMs: round(nearestRank(valid.map((snapshot) => snapshot.totalMs)), 3),
+    medianFirstChunkMs: round(
+      nearestRank(valid.map((snapshot) => snapshot.firstChunkMs ?? 0)),
+      3,
+    ),
+    medianMaxChunkIntervalMs: round(
+      nearestRank(valid.map((snapshot) => snapshot.maxChunkIntervalMs ?? 0)),
+      3,
+    ),
+    transferredBytes: roundInt(nearestRank(valid.map((snapshot) => snapshot.transferredBytes))),
+    chunks: roundInt(nearestRank(valid.map((snapshot) => snapshot.chunks))),
+    stages,
+    note:
+      'Guest stages measured on Node mirrors; guestReceive includes fetch/network wait and guestSqliteInsert is not modeled in Node.',
+  };
+}
+
+function summarizeDownloadRuns(runs, sizeBytes) {
+  const medianTotal = nearestRank(runs.map((run) => run.totalMs));
+  const medianDownload = nearestRank(runs.map((run) => run.downloadMs));
+  const medianVerify = nearestRank(runs.map((run) => run.verifyMs));
+  const medianCounterValuesForRun = medianCounterValues(runs);
+  return {
+    downloadMedianMs: round(medianDownload),
+    standaloneVerifyMedianMs: round(medianVerify),
+    totalEndToEndMedianMs: round(medianTotal),
+    throughputMBps: round(sizeBytes / MIB / (medianTotal / 1000)),
+    reps: {
+      downloadMs: runs.map((run) => round(run.downloadMs)),
+      verifyMs: runs.map((run) => round(run.verifyMs)),
+      totalMs: runs.map((run) => round(run.totalMs)),
+    },
+    ioPerRun: medianCounterValuesForRun,
+    reasoning: {
+      diskReadBytes: medianCounterValuesForRun.readBytes,
+      diskWriteBytes: medianCounterValuesForRun.writeBytes,
+      hashedBytes: medianCounterValuesForRun.hashBytes,
+      postDownloadVerifyReadBytes: roundInt(
+        nearestRank(runs.map((run) => run.verifyReadBytes)),
+      ),
+    },
+    metrics: summarizeMetricsSnapshots(runs.map((run) => run.metricsSnapshot)),
+  };
+}
+
+async function benchDownloadMirror(
+  mirror,
+  baseUrl,
+  sizeMiB,
+  sizeBytes,
+  expectedSha,
+  requests,
+) {
+  const freshRuns = [];
+  const resumeRuns = [];
+  let resumedRange = null;
+
+  for (let rep = 0; rep < REPS; rep += 1) {
+    const freshTarget = join(downloadDir, `fresh-${mirror}-${sizeMiB}-${rep}.part`);
+    const freshFinal = join(downloadDir, `fresh-${mirror}-${sizeMiB}-${rep}.mp3`);
+    await rm(freshTarget, { force: true });
+    await rm(freshFinal, { force: true });
+    const freshCounters = createCounters();
+    const freshMetrics =
+      mirror === 'optimized'
+        ? new TransferMetrics('guest', { traceId: `fresh-${sizeMiB}-${rep}` })
+        : null;
+    let freshDigest;
+    let verifyReadBytes = 0;
+    let verifyMs = 0;
+    const freshRequestStart = requests.length;
+    const freshStart = performance.now();
+    if (mirror === 'optimized') {
+      const sink = await createNodeHashingSink(
+        freshTarget,
+        sizeBytes,
+        freshCounters,
+        freshMetrics,
+      );
+      await downloadWithResume({
+        url: `${baseUrl}/file/${sizeMiB}`,
+        expectedBytes: sizeBytes,
+        openSink: async () => sink,
+        fetchImpl: fetch,
+        ...(freshMetrics ? { metrics: freshMetrics } : {}),
+      });
+      freshDigest = sink.digest();
+    } else {
+      await downloadWithResume({
+        url: `${baseUrl}/file/${sizeMiB}`,
+        expectedBytes: sizeBytes,
+        openSink: async () => createNodePlainSink(freshTarget, freshCounters),
+        fetchImpl: fetch,
+      });
+      const verifyStart = performance.now();
+      const beforeRead = freshCounters.readBytes;
+      freshDigest = await hashFileOptimized(freshTarget, sizeBytes, freshCounters);
+      verifyMs = performance.now() - verifyStart;
+      verifyReadBytes = freshCounters.readBytes - beforeRead;
+    }
+    const downloadMs = performance.now() - freshStart - verifyMs;
+    const totalMs = downloadMs + verifyMs;
+    const freshDisk = await stat(freshTarget);
+    if (freshDisk.size !== sizeBytes || freshDigest !== expectedSha) {
+      throw new Error(`Fresh ${mirror} download verification failed for ${sizeMiB} MiB`);
+    }
+    if (requests.slice(freshRequestStart).some((request) => request.range !== null)) {
+      throw new Error('Fresh download unexpectedly sent a Range header');
+    }
+    if (freshMetrics) {
+      await freshMetrics.measure('guestPromote', sizeBytes, () => rename(freshTarget, freshFinal));
+    } else {
+      await rename(freshTarget, freshFinal);
+    }
+    freshRuns.push({
+      downloadMs,
+      verifyMs,
+      totalMs,
+      verifyReadBytes,
+      counters: freshCounters,
+      metricsSnapshot: freshMetrics?.snapshot() ?? null,
+    });
+
+    const resumeTarget = join(downloadDir, `resume-${mirror}-${sizeMiB}-${rep}.part`);
+    const resumeFinal = join(downloadDir, `resume-${mirror}-${sizeMiB}-${rep}.mp3`);
+    const half = Math.floor(sizeBytes / 2);
+    await rm(resumeFinal, { force: true });
+    const payload = await stat(freshFinal);
+    if (payload.size !== sizeBytes) throw new Error('Fresh file disappeared');
+    const freshHandle = await open(freshFinal, 'r');
+    try {
+      const prefix = Buffer.allocUnsafe(half);
+      const { bytesRead } = await freshHandle.read(prefix, 0, half, 0);
+      if (bytesRead !== half) throw new Error('Could not seed resume file');
+      await writeFile(resumeTarget, prefix);
+    } finally {
+      await freshHandle.close();
+    }
+    const resumeCounters = createCounters();
+    const resumeMetrics =
+      mirror === 'optimized'
+        ? new TransferMetrics('guest', { traceId: `resume-${sizeMiB}-${rep}` })
+        : null;
+    let resumeDigest;
+    let resumeVerifyReadBytes = 0;
+    let resumeVerifyMs = 0;
+    const resumeRequestStart = requests.length;
+    const resumeStart = performance.now();
+    if (mirror === 'optimized') {
+      const sink = await createNodeHashingSink(
+        resumeTarget,
+        sizeBytes,
+        resumeCounters,
+        resumeMetrics,
+      );
+      const result = await downloadWithResume({
+        url: `${baseUrl}/file/${sizeMiB}`,
+        expectedBytes: sizeBytes,
+        openSink: async () => sink,
+        fetchImpl: fetch,
+        ...(resumeMetrics ? { metrics: resumeMetrics } : {}),
+      });
+      if (result.resumedFrom !== half) {
+        throw new Error(`Resume ${mirror} did not report resumedFrom=${half}`);
+      }
+      resumeDigest = sink.digest();
+    } else {
+      const result = await downloadWithResume({
+        url: `${baseUrl}/file/${sizeMiB}`,
+        expectedBytes: sizeBytes,
+        openSink: async () => createNodePlainSink(resumeTarget, resumeCounters),
+        fetchImpl: fetch,
+      });
+      if (result.resumedFrom !== half) {
+        throw new Error(`Resume ${mirror} did not report resumedFrom=${half}`);
+      }
+      const verifyStart = performance.now();
+      const beforeRead = resumeCounters.readBytes;
+      resumeDigest = await hashFileOptimized(resumeTarget, sizeBytes, resumeCounters);
+      resumeVerifyMs = performance.now() - verifyStart;
+      resumeVerifyReadBytes = resumeCounters.readBytes - beforeRead;
+    }
+    const resumeDownloadMs = performance.now() - resumeStart - resumeVerifyMs;
+    const resumeTotalMs = resumeDownloadMs + resumeVerifyMs;
+    const resumeDisk = await stat(resumeTarget);
+    if (resumeDisk.size !== sizeBytes || resumeDigest !== expectedSha) {
+      throw new Error(`Resumed ${mirror} download verification failed for ${sizeMiB} MiB`);
+    }
+    const resumeRequests = requests.slice(resumeRequestStart);
+    if (resumeRequests.length === 0 || resumeRequests[0].range !== `bytes=${half}-`) {
+      throw new Error(`Resume ${mirror} did not send Range: bytes=${half}-`);
+    }
+    resumedRange = resumeRequests[0].range;
+    if (resumeMetrics) {
+      await resumeMetrics.measure('guestPromote', sizeBytes, () =>
+        rename(resumeTarget, resumeFinal),
+      );
+    } else {
+      await rename(resumeTarget, resumeFinal);
+    }
+    resumeRuns.push({
+      downloadMs: resumeDownloadMs,
+      verifyMs: resumeVerifyMs,
+      totalMs: resumeTotalMs,
+      verifyReadBytes: resumeVerifyReadBytes,
+      counters: resumeCounters,
+      metricsSnapshot: resumeMetrics?.snapshot() ?? null,
+    });
+    await rm(freshFinal, { force: true });
+    await rm(resumeFinal, { force: true });
+    await rm(freshTarget, { force: true });
+    await rm(resumeTarget, { force: true });
+  }
+
+  return {
+    fresh: summarizeDownloadRuns(freshRuns, sizeBytes),
+    resumedFromHalf: {
+      resumedFromBytes: Math.floor(sizeBytes / 2),
+      rangeHeader: resumedRange,
+      ...summarizeDownloadRuns(resumeRuns, sizeBytes),
     },
   };
 }
 
 async function benchDownloads() {
-  const payload = Buffer.allocUnsafe(DOWNLOAD_SIZE);
-  for (let offset = 0; offset < payload.length; offset += 4) {
-    payload.writeUInt32LE((offset * 2246822519 + 7) >>> 0, offset);
+  const maxPayload = Buffer.allocUnsafe(50 * MIB);
+  for (let offset = 0; offset < maxPayload.length; offset += 4) {
+    maxPayload.writeUInt32LE((offset * 2246822519 + 7) >>> 0, offset);
   }
-  const expectedSha = createHash('sha256').update(payload).digest('hex');
-  const { base, server, requests } = await startRangeServer(payload);
+  const { base: baseUrl, server, requests } = await startRangeServer(maxPayload);
   await mkdir(downloadDir, { recursive: true });
+  const results = {};
   try {
-    const freshTimes = [];
-    for (let rep = 0; rep < REPS; rep += 1) {
-      const target = join(downloadDir, `fresh-${rep}.part`);
-      requests.length = 0;
-      const start = performance.now();
-      const result = await downloadWithResume({
-        url: `${base}/file`,
-        expectedBytes: payload.length,
-        openSink: async () => nodeFsSink(target),
-        fetchImpl: fetch,
-      });
-      const elapsed = performance.now() - start;
-      const disk = await stat(target);
-      const digest = createHash('sha256').update(await readFile(target)).digest('hex');
-      if (disk.size !== payload.length || digest !== expectedSha || result.attempts !== 1) {
-        throw new Error('Fresh download verification failed');
-      }
-      if (requests.some((item) => item.range !== null)) throw new Error('Fresh download unexpectedly sent Range');
-      freshTimes.push(elapsed);
+    for (const sizeMiB of DOWNLOAD_SIZES_MIB) {
+      const sizeBytes = sizeMiB * MIB;
+      const expectedSha = createHash('sha256')
+        .update(maxPayload.subarray(0, sizeBytes))
+        .digest('hex');
+      results[`${sizeMiB}MiB`] = {
+        fileSizeMiB: sizeMiB,
+        reps: REPS,
+        optimized: await benchDownloadMirror(
+          'optimized',
+          baseUrl,
+          sizeMiB,
+          sizeBytes,
+          expectedSha,
+          requests,
+        ),
+        ...(COMPARE
+          ? {
+              baselineMirror: await benchDownloadMirror(
+                'baseline',
+                baseUrl,
+                sizeMiB,
+                sizeBytes,
+                expectedSha,
+                requests,
+              ),
+            }
+          : {}),
+      };
     }
-
-    const resumeTimes = [];
-    let resumeRanges = [];
-    for (let rep = 0; rep < REPS; rep += 1) {
-      const target = join(downloadDir, `resume-${rep}.part`);
-      const half = Math.floor(payload.length / 2);
-      await writeFile(target, payload.subarray(0, half));
-      requests.length = 0;
-      const start = performance.now();
-      const result = await downloadWithResume({
-        url: `${base}/file`,
-        expectedBytes: payload.length,
-        openSink: async () => nodeFsSink(target),
-        fetchImpl: fetch,
-      });
-      const elapsed = performance.now() - start;
-      const disk = await stat(target);
-      if (disk.size !== payload.length || result.resumedFrom !== half) {
-        throw new Error('Resumed download verification failed');
-      }
-      resumeRanges = requests.map((item) => item.range);
-      if (resumeRanges[0] !== `bytes=${half}-`) throw new Error('Resume did not send Range');
-      resumeTimes.push(elapsed);
-    }
-
-    return {
-      download: {
-        fileSizeMiB: DOWNLOAD_SIZE / 1024 / 1024,
-        freshMedianMs: round(nearestRank(freshTimes)),
-        freshMBps: round(DOWNLOAD_SIZE / 1024 / 1024 / (nearestRank(freshTimes) / 1000)),
-        freshRepsMs: freshTimes.map((value) => round(value)),
-        resumedFromHalfMedianMs: round(nearestRank(resumeTimes)),
-        resumedRangeHeader: resumeRanges[0],
-        resumedRepsMs: resumeTimes.map((value) => round(value)),
-      },
-    };
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(() => resolve()));
   }
+  return results;
 }
 
 function makeTracks(count) {
@@ -376,7 +1164,7 @@ async function benchQueueTransition() {
   const planUsPerCall = ((performance.now() - planStart) * 1000) / planIterations;
   if (!plan) throw new Error('plan missing');
 
-  const payload = Buffer.allocUnsafe(8 * 1024 * 1024);
+  const payload = Buffer.allocUnsafe(8 * MIB);
   for (let offset = 0; offset < payload.length; offset += 4) {
     payload.writeUInt32LE((offset * 747796405 + 11) >>> 0, offset);
   }
@@ -396,8 +1184,8 @@ async function benchQueueTransition() {
       });
       const slowDownload = downloadWithResume({
         url: `${base}/slow`,
-        expectedBytes: 16 * 1024 * 1024,
-        openSink: async () => nodeFsSink(slowTarget),
+        expectedBytes: 8 * MIB,
+        openSink: async () => createNodePlainSink(slowTarget, createCounters()),
         fetchImpl: fetch,
         signal: slowController.signal,
         onProgress: (progress) => {
@@ -406,7 +1194,6 @@ async function benchQueueTransition() {
       }).catch((error) => error);
       await reached;
       const transitionStart = performance.now();
-      // Re-plan for the new queue/current track using the production planner.
       const nextPlan = planLibraryTransfer({
         manifest,
         localSha256: localSha,
@@ -415,14 +1202,13 @@ async function benchQueueTransition() {
         policy: 'next',
       });
       if (!nextPlan.current) throw new Error('Expected missing current track in plan');
-      // Abort the queued prefetch and prioritize the new current track.
       slowController.abort();
       await slowDownload;
       const nextController = new AbortController();
       await downloadWithResume({
         url: `${base}/next`,
         expectedBytes: payload.length,
-        openSink: async () => nodeFsSink(nextTarget),
+        openSink: async () => createNodePlainSink(nextTarget, createCounters()),
         fetchImpl: fetch,
         signal: nextController.signal,
       });
@@ -451,21 +1237,174 @@ async function benchQueueTransition() {
   };
 }
 
+async function runTransportMirror(sourcePath, totalBytes, config) {
+  const chunkSize = config.chunkKiB * 1024;
+  const metrics = new TransferMetrics('host', { traceId: config.name });
+  let listenerAdds = 0;
+  let listenerRemoves = 0;
+  if (!config.perWriteListeners) listenerAdds += 2;
+  let base64Calls = 0;
+  let sinkBytes = 0;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let failed = false;
+  let nativeChain = Promise.resolve();
+  const handle = await open(sourcePath, 'r');
+
+  const writeSocket = (buffer) => {
+    if (config.perWriteListeners) listenerAdds += 2;
+    const start = metrics.now();
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    const encoded = buffer.toString('base64');
+    base64Calls += 1;
+    return new Promise((resolve) => {
+      nativeChain = nativeChain.then(
+        () =>
+          new Promise((done) => {
+            setImmediate(() => {
+              const decoded = Buffer.from(encoded, 'base64');
+              sinkBytes += decoded.byteLength;
+              inFlight -= 1;
+              if (config.perWriteListeners) listenerRemoves += 2;
+              metrics.record('hostSocketWrite', metrics.now() - start, buffer.byteLength);
+              metrics.markChunk(buffer.byteLength);
+              resolve(true);
+              done();
+            });
+          }),
+      );
+    });
+  };
+
+  try {
+    const inflight = [];
+    const settleOldest = async () => {
+      const pending = inflight.shift();
+      if (pending && !(await pending)) failed = true;
+    };
+    let offset = 0;
+    while (offset < totalBytes && !failed) {
+      if (inflight.length >= config.window) await settleOldest();
+      const length = Math.min(chunkSize, totalBytes - offset);
+      const buffer = Buffer.allocUnsafe(length);
+      const readStart = metrics.now();
+      const { bytesRead } = await handle.read(buffer, 0, length, offset);
+      if (bytesRead <= 0) throw new Error('Short read in transport mirror');
+      metrics.record('hostFileRead', metrics.now() - readStart, bytesRead);
+      inflight.push(writeSocket(buffer.subarray(0, bytesRead)));
+      offset += bytesRead;
+    }
+    while (inflight.length > 0) await settleOldest();
+    await nativeChain;
+  } finally {
+    await handle.close();
+    if (!config.perWriteListeners) listenerRemoves += 2;
+  }
+  if (failed || sinkBytes !== totalBytes) {
+    throw new Error(`Transport mirror failed: sent ${sinkBytes} of ${totalBytes}`);
+  }
+  return {
+    base64Calls,
+    listenerAdds,
+    listenerRemoves,
+    maxInFlight,
+    metricsSnapshot: metrics.snapshot(),
+  };
+}
+
+function summarizeHostStages(snapshots) {
+  const valid = snapshots.filter(Boolean);
+  const out = {};
+  for (const stage of ['hostFileRead', 'hostSocketWrite']) {
+    const entries = valid.map((snapshot) => snapshot.stages[stage]).filter(Boolean);
+    if (entries.length === 0) continue;
+    out[stage] = {
+      medianTotalMs: round(nearestRank(entries.map((entry) => entry.totalMs)), 3),
+      medianMaxMs: round(nearestRank(entries.map((entry) => entry.maxMs)), 3),
+      count: roundInt(nearestRank(entries.map((entry) => entry.count))),
+      bytes: roundInt(nearestRank(entries.map((entry) => entry.bytes))),
+    };
+  }
+  return out;
+}
+
+async function benchTransport() {
+  const totalBytes = TRANSPORT_PAYLOAD_MIB * MIB;
+  const sourcePath = join(root, 'transport-payload.bin');
+  const payload = Buffer.allocUnsafe(totalBytes);
+  for (let offset = 0; offset < payload.length; offset += 4) {
+    payload.writeUInt32LE((offset * 2246822519 + 3) >>> 0, offset);
+  }
+  await writeFile(sourcePath, payload);
+  const configs = {};
+  for (const config of TRANSPORT_CONFIGS) {
+    const runs = [];
+    for (let rep = 0; rep < REPS; rep += 1) {
+      const start = performance.now();
+      const result = await runTransportMirror(sourcePath, totalBytes, config);
+      runs.push({ wallMs: performance.now() - start, ...result });
+    }
+    const medianWall = nearestRank(runs.map((run) => run.wallMs));
+    configs[config.name] = {
+      chunkKiB: config.chunkKiB,
+      window: config.window,
+      perWriteListeners: config.perWriteListeners,
+      production: Boolean(config.production),
+      medianMs: round(medianWall),
+      throughputMBps: round(totalBytes / MIB / (medianWall / 1000)),
+      repsMs: runs.map((run) => round(run.wallMs)),
+      base64Calls: roundInt(nearestRank(runs.map((run) => run.base64Calls))),
+      listenerAdds: roundInt(nearestRank(runs.map((run) => run.listenerAdds))),
+      listenerRemoves: roundInt(nearestRank(runs.map((run) => run.listenerRemoves))),
+      maxInFlight: roundInt(nearestRank(runs.map((run) => run.maxInFlight))),
+      hostStages: summarizeHostStages(runs.map((run) => run.metricsSnapshot)),
+    };
+  }
+  const production = Object.entries(configs).find(([, value]) => value.production);
+  return {
+    payloadMiB: TRANSPORT_PAYLOAD_MIB,
+    reps: REPS,
+    productionConfig: production ? production[0] : null,
+    configs,
+    limitation:
+      'Node mirror of JS Base64 encode -> serialized native decode/write callback and per-write listener registration. Node scheduling can complete callbacks before the next disk read, so maxInFlight may stay below the configured window; server unit tests verify the window bound. Does not measure the RN bridge, Android executor, iOS GCDAsyncSocket, TCP congestion or Wi-Fi.',
+  };
+}
+
 async function main() {
+  const memory = { before: memorySnapshot() };
   await mkdir(pickedDir, { recursive: true });
   await mkdir(destDir, { recursive: true });
   try {
+    const environment = {
+      runtime: `Node ${process.version}`,
+      platform: `${process.platform} ${process.arch}`,
+      reps: REPS,
+      compareModes: COMPARE,
+      scope:
+        'Pure production modules + real temp files + local HTTP Range server; hash/copy/download strategy mirrored in Node. No native Expo/Android/iOS/audio/UI measurement.',
+      importSizesMiB: IMPORT_CASES.map((entry) => entry.sizeMiB),
+      downloadSizesMiB: DOWNLOAD_SIZES_MIB,
+      importHashChunkBytes: CHUNK_SIZE,
+      downloadWriteBufferBytes: WRITE_CHUNK_SIZE,
+      hostStreamChunkBytes: TRACK_STREAM_CHUNK_BYTES,
+      hostStreamWriteWindow: TRACK_STREAM_WRITE_WINDOW,
+    };
+    const imports = await benchImports();
+    memory.afterImports = memorySnapshot();
+    const downloads = await benchDownloads();
+    memory.afterDownloads = memorySnapshot();
+    const transport = await benchTransport();
+    const queue = await benchQueueTransition();
+    memory.afterQueue = memorySnapshot();
     const results = {
-      environment: {
-        runtime: `Node ${process.version}`,
-        platform: `${process.platform} ${process.arch}`,
-        scope:
-          'Pure production modules + real temp files + local HTTP Range server; no native Expo/Android/iOS/audio/UI measurement',
-        fileSizeMiB: FILE_SIZE / 1024 / 1024,
-      },
-      ...(await benchImports()),
-      ...(await benchDownloads()),
-      ...(await benchQueueTransition()),
+      environment,
+      memory,
+      imports,
+      downloads,
+      transport,
+      ...queue,
     };
     console.log(JSON.stringify(results, null, 2));
   } finally {

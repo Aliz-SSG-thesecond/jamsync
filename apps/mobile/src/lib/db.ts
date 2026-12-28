@@ -169,6 +169,7 @@ export async function insertTrack(
   source: 'import' | 'download',
 ): Promise<StoredTrack> {
   const db = await open();
+  const addedAt = track.addedAt || Date.now();
   await db.runAsync(
     `INSERT OR REPLACE INTO tracks
       (id, title, artist, album, duration_ms, mime_type, size_bytes, sha256, artwork_color, added_at, uri, source)
@@ -182,13 +183,26 @@ export async function insertTrack(
     track.sizeBytes,
     track.sha256,
     track.artworkColor,
-    track.addedAt || Date.now(),
+    addedAt,
     uri,
     source,
   );
-  const stored = await getTrack(track.id);
-  if (!stored) throw new Error('Track was not saved');
-  return stored;
+  // The row values are known after the write; avoid a second bridge round-trip
+  // to SELECT the track we just inserted.
+  return {
+    id: track.id,
+    title: track.title,
+    artist: track.artist,
+    album: track.album,
+    durationMs: track.durationMs,
+    mimeType: track.mimeType,
+    sizeBytes: track.sizeBytes,
+    sha256: track.sha256,
+    artworkColor: track.artworkColor,
+    addedAt,
+    uri,
+    source,
+  };
 }
 
 export async function updateTrack(

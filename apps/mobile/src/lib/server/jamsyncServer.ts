@@ -17,6 +17,8 @@ import {
 } from '@jamsync/core';
 
 import { JAMSYNC_BASE_PORT, JAMSYNC_PORT_ATTEMPTS } from './ports';
+import { TRACK_STREAM_CHUNK_BYTES, TRACK_STREAM_WRITE_WINDOW } from './streamConfig';
+import { TransferMetrics, type TransferMetricsSnapshot } from '../transferMetrics';
 import { acceptKey, view, WsConnection, type WsSendable } from './ws';
 
 type Server = InstanceType<typeof TcpSocket.Server>;
@@ -46,6 +48,8 @@ export interface JamSyncServerOptions {
   onSuggest?: (guestId: string, trackId: string) => boolean;
   onGuestsChanged?: (guests: Guest[]) => void;
   onError?: (message: string) => void;
+  /** Optional host-side trace for each track stream (diagnostics/benchmarks). */
+  onTransferMetrics?: (report: TransferMetricsSnapshot) => void;
 }
 
 interface Client {
@@ -55,7 +59,56 @@ interface Client {
   closed: boolean;
 }
 
-const CHUNK_SIZE = 128 * 1024;
+const CHUNK_SIZE = TRACK_STREAM_CHUNK_BYTES;
+
+interface TrackChunkReader {
+  read(length: number): Promise<Uint8Array>;
+  close(): void;
+}
+
+async function openNativeTrackReader(uri: string, offset: number): Promise<TrackChunkReader | null> {
+  if (Platform.OS === 'web') return null;
+  try {
+    // Imported lazily so the pure protocol helpers remain loadable in tests
+    // that do not install native Expo modules.
+    const { File, FileMode } = await import('expo-file-system');
+    const handle = new File(uri).open(FileMode.ReadOnly);
+    if (typeof handle.readBytes !== 'function') {
+      handle.close();
+      return null;
+    }
+    try {
+      handle.offset = offset;
+    } catch {
+      try {
+        handle.close();
+      } catch {
+        // Ignore close failure after an invalid handle.
+      }
+      return null;
+    }
+    let closed = false;
+    return {
+      async read(length: number) {
+        const bytes = await handle.readBytes(length);
+        return bytes instanceof Uint8Array
+          ? bytes
+          : new Uint8Array(bytes as unknown as ArrayBuffer);
+      },
+      close() {
+        if (closed) return;
+        closed = true;
+        try {
+          handle.close();
+        } catch {
+          // The handle may already be closed after a socket failure.
+        }
+      },
+    };
+  } catch {
+    return null;
+  }
+}
 
 /**
  * A tiny HTTP + WebSocket server that runs on the host phone's LAN interface.
@@ -614,30 +667,132 @@ export class JamSyncServer {
       '',
       '',
     ].join('\r\n');
-    if (!(await writeSocket(socket, Buffer.from(headers, 'ascii')))) return;
+    const metrics = this.options.onTransferMetrics
+      ? new TransferMetrics('host', { traceId: hosted.track.sha256 })
+      : null;
+    const writer = new SocketWriter(socket);
+    let reader: TrackChunkReader | null = null;
+    try {
+      if (!(await writer.write(Buffer.from(headers, 'ascii')))) {
+        socket.destroy();
+        return;
+      }
+      reader = await openNativeTrackReader(hosted.uri, start);
+      const inflight: Promise<boolean>[] = [];
+      let failed = false;
 
-    let offset = start;
-    while (offset <= end) {
-      const chunkLength = Math.min(CHUNK_SIZE, end - offset + 1);
-      let base64: string;
-      try {
-        base64 = await readFileChunk(hosted.uri, offset, chunkLength);
-      } catch (error) {
-        this.options.onError?.(
-          `Track read failed at ${offset}: ${error instanceof Error ? error.message : String(error)}`,
+      const settleOldest = async (): Promise<boolean> => {
+        const pending = inflight.shift();
+        if (!pending) return true;
+        const ok = await pending;
+        if (!ok) {
+          failed = true;
+          // Unblock any remaining pipelined writers before destroying; their
+          // native callbacks may never fire after a socket error/close.
+          writer.abort();
+          socket.destroy();
+        }
+        return ok;
+      };
+
+      let offset = start;
+      while (offset <= end && !failed) {
+        if (inflight.length >= TRACK_STREAM_WRITE_WINDOW) {
+          if (!(await settleOldest())) break;
+        }
+        const chunkLength = Math.min(CHUNK_SIZE, end - offset + 1);
+        const readStarted = metrics?.now();
+        let payload: Buffer | null = null;
+        if (reader) {
+          const activeReader = reader;
+          try {
+            const bytes = await activeReader.read(chunkLength);
+            if (bytes.byteLength > 0 && bytes.byteLength <= chunkLength) {
+              payload = bytesToBuffer(bytes);
+            } else if (bytes.byteLength > chunkLength) {
+              // Defensive: never send more than the advertised range. Drop the
+              // native handle and let the legacy reader re-read this chunk.
+              activeReader.close();
+              reader = null;
+            } else {
+              // A zero-length read can mean an unseekable content-provider
+              // descriptor; fall back to the legacy stream reader at `offset`.
+              activeReader.close();
+              reader = null;
+            }
+          } catch {
+            activeReader.close();
+            reader = null;
+          }
+        }
+        if (!payload) {
+          let base64: string;
+          try {
+            base64 = await readFileChunk(hosted.uri, offset, chunkLength);
+          } catch (error) {
+            this.options.onError?.(
+              `Track read failed at ${offset}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            failed = true;
+            writer.abort();
+            socket.destroy();
+            break;
+          }
+          if (!base64) {
+            failed = true;
+            writer.abort();
+            socket.destroy();
+            break;
+          }
+          payload = Buffer.from(base64, 'base64');
+          if (payload.byteLength === 0) {
+            failed = true;
+            writer.abort();
+            socket.destroy();
+            break;
+          }
+          if (payload.byteLength > chunkLength) payload = payload.subarray(0, chunkLength);
+        }
+        if (metrics) {
+          metrics.record('hostFileRead', metrics.now() - (readStarted ?? 0), payload.byteLength);
+        }
+        const chunk = payload;
+        inflight.push(
+          (async () => {
+            const ok = metrics
+              ? await metrics.measure('hostSocketWrite', chunk.byteLength, () =>
+                  writer.write(chunk),
+                )
+              : await writer.write(chunk);
+            if (ok) metrics?.markChunk(chunk.byteLength);
+            return ok;
+          })(),
         );
-        socket.destroy();
-        return;
+        offset += chunk.byteLength;
       }
-      if (!base64) {
-        socket.destroy();
-        return;
+
+      while (inflight.length > 0) {
+        if (!(await settleOldest())) {
+          failed = true;
+          break;
+        }
       }
-      const ok = await writeSocket(socket, base64, 'base64');
-      if (!ok) return;
-      offset += chunkLength;
+      if (!failed && !writer.isAborted) {
+        socket.end();
+      } else {
+        socket.destroy();
+      }
+    } finally {
+      reader?.close();
+      writer.dispose();
+      if (metrics && this.options.onTransferMetrics) {
+        try {
+          this.options.onTransferMetrics(metrics.snapshot());
+        } catch {
+          // Diagnostics must never break a response.
+        }
+      }
     }
-    socket.end();
   }
 
   // Kept as a field so the intent of the upgrade path is explicit to readers.
@@ -782,31 +937,85 @@ function writeJson(socket: Socket, status: number, value: unknown): void {
 
 type SocketEncoding = 'utf8' | 'base64' | 'ascii';
 
-function writeSocket(
-  socket: Socket,
-  data: Buffer | string,
-  encoding?: SocketEncoding,
-): Promise<boolean> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      resolve(ok);
-    };
-    try {
-      const onError = () => done(false);
-      socket.once('error', onError);
-      const callback = (error?: Error) => {
-        socket.removeListener('error', onError);
-        done(!error);
+/** Wrap native bytes without copying when they already live in an ArrayBuffer. */
+function bytesToBuffer(bytes: Uint8Array): Buffer {
+  if (Buffer.isBuffer(bytes)) return bytes;
+  if (bytes.buffer instanceof ArrayBuffer) {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
+  return Buffer.from(bytes);
+}
+
+/**
+ * Per-response socket writer. Listens for error/close once instead of adding
+ * and removing listeners for every chunk, resolves all pending write promises
+ * on failure, and lets the stream keep a bounded number of native writes in
+ * flight (react-native-tcp-socket serializes writes per socket on an executor).
+ */
+class SocketWriter {
+  private readonly socket: Socket;
+  private readonly pending = new Set<() => void>();
+  private failed = false;
+  private disposed = false;
+  private readonly onError = () => this.abort();
+  private readonly onClose = () => this.abort();
+
+  constructor(socket: Socket) {
+    this.socket = socket;
+    socket.on('error', this.onError);
+    socket.on('close', this.onClose);
+  }
+
+  get isAborted(): boolean {
+    return this.failed;
+  }
+
+  write(data: Buffer | string, encoding?: SocketEncoding): Promise<boolean> {
+    if (this.failed || this.disposed) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let settled = false;
+      const abort = () => finish(false);
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        this.pending.delete(abort);
+        resolve(ok);
       };
-      if (encoding) socket.write(data, encoding, callback);
-      else socket.write(data, 'utf8', callback);
-    } catch {
-      done(false);
-    }
-  });
+      this.pending.add(abort);
+      try {
+        const callback = (error?: Error) => {
+          if (error) {
+            finish(false);
+            // A failed native write means the response is unusable. Abort all
+            // other in-flight writes so no promise waits on a callback that
+            // may never arrive.
+            this.abort();
+            return;
+          }
+          finish(!this.failed);
+        };
+        if (encoding) this.socket.write(data, encoding, callback);
+        else this.socket.write(data, 'utf8', callback);
+      } catch {
+        finish(false);
+        this.abort();
+      }
+    });
+  }
+
+  abort(): void {
+    if (this.failed) return;
+    this.failed = true;
+    for (const finish of [...this.pending]) finish();
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.socket.removeListener('error', this.onError);
+    this.socket.removeListener('close', this.onClose);
+    this.abort();
+  }
 }
 
 /** Reads a byte range from a local file as base64. Injectable for tests. */

@@ -12,11 +12,12 @@ import {
   extensionFromMime,
   extensionFromUri,
   fileMatchesSize,
-  fingerprintFile,
   importMetadataFor,
   mimeFromExtension,
   promoteDownloadedFile,
-  stageImportedAudio,
+  promoteImportedAudio,
+  releaseImportStagingLease,
+  stageImportedAudioWithHash,
   tracksDirectory,
   verifyTrackFile,
   type DownloadProgress,
@@ -33,6 +34,7 @@ import {
 } from './db';
 import type { ImportPhase } from './importQueue';
 import { logDiagnostic } from './diagnostics';
+import { TransferMetrics, type TransferTraceOptions } from './transferMetrics';
 
 /* ----------------------------- library events ----------------------------- */
 
@@ -243,10 +245,12 @@ function fileNameFromUri(uri: string): string {
 }
 
 /**
- * Import one picked file. The SHA-256 is computed first so a duplicate is
- * returned without copying or probing; new files are copied to a staging file,
- * inserted immediately with duration 0, and duration probing continues in the
- * background.
+ * Import one picked file. The picked bytes are streamed once into a unique
+ * staging file while SHA-256 is computed, so unique imports never read the
+ * source twice. After the digest is known, SQLite checks serialize per hash:
+ * a verified duplicate deletes staging, while a new or missing/corrupt entry
+ * promotes that same staged file atomically into the library. The row is
+ * inserted immediately with duration 0 and probing continues in background.
  */
 export async function importTrackDetailed(
   pickedUri: string,
@@ -259,108 +263,108 @@ export async function importTrackDetailed(
 
   const name = originalName?.trim() || fileNameFromUri(pickedUri);
 
-  onPhase('hashing', 0);
-  const fingerprint = await fingerprintFile(pickedUri, {
+  const staged = await stageImportedAudioWithHash(pickedUri, {
     ...(signal ? { signal } : {}),
-    onProgress: (bytesRead, totalBytes) => {
-      if (totalBytes > 0) onPhase('hashing', bytesRead / totalBytes);
-    },
+    onPhase: (phase, ratio) => onPhase(phase, ratio),
+    retainActive: true,
   });
-  const sourceSize = fingerprint.sizeBytes;
-  const digest = fingerprint.sha256;
-  if (sourceSize <= 0) throw new Error('That audio file is empty.');
-  onPhase('hashing', 1);
-  if (signal?.aborted) throw abortError();
+  const sourceSize = staged.sizeBytes;
+  const digest = staged.sha256;
 
-  return withShaLock(
-    digest,
-    async () => {
+  try {
+    if (sourceSize <= 0) throw new Error('That audio file is empty.');
     if (signal?.aborted) throw abortError();
-    const existing = await getTrackBySha(digest);
-    if (existing) {
-      let alreadyStored = await fileMatchesSize(existing.uri, sourceSize);
-      if (alreadyStored) {
-        // Same-size corruption is rare, but a duplicate import is a natural
-        // moment to verify the existing file without rehashing on every room
-        // connection. A failed check restores the track from the picked copy.
-        alreadyStored = await verifyTrackFile(existing.uri, sourceSize, digest, signal);
+    return await withShaLock(
+      digest,
+      async () => {
         if (signal?.aborted) throw abortError();
-      }
-      if (!alreadyStored) {
-        // The database knew this fingerprint but its file vanished or changed
-        // size. Restore it from the picked copy instead of failing silently.
-        await stageImportedAudio(pickedUri, existing.uri, sourceSize, {
-          ...(signal ? { signal } : {}),
-          onPhase: (phase, ratio) => onPhase(phase, ratio),
-        });
-        if (signal?.aborted) throw abortError();
-        const repaired = await insertTrack(
-          {
-            id: existing.id,
-            title: existing.title,
-            artist: existing.artist,
-            album: existing.album,
-            durationMs: existing.durationMs,
-            mimeType: existing.mimeType,
-            sizeBytes: sourceSize,
-            sha256: existing.sha256,
-            artworkColor: existing.artworkColor,
-            addedAt: existing.addedAt,
-          },
-          existing.uri,
-          existing.source,
-        );
-        emitTrack(repaired);
-        queueDurationProbe(repaired);
+        const existing = await getTrackBySha(digest);
+        if (existing) {
+          let alreadyStored = await fileMatchesSize(existing.uri, sourceSize);
+          if (alreadyStored) {
+            // Same-size corruption is rare, but a duplicate import is a natural
+            // moment to verify the existing file without rehashing on every
+            // room connection. A failed check restores the staged copy.
+            alreadyStored = await verifyTrackFile(existing.uri, sourceSize, digest, signal);
+            if (signal?.aborted) throw abortError();
+          }
+          if (!alreadyStored) {
+            // The database knew this fingerprint but its file vanished or
+            // changed. Promote the already hashed staging copy, then restore
+            // the row metadata instead of failing silently.
+            await promoteImportedAudio(staged.stagingUri, existing.uri);
+            if (signal?.aborted) throw abortError();
+            onPhase('saving', 1);
+            const repaired = await insertTrack(
+              {
+                id: existing.id,
+                title: existing.title,
+                artist: existing.artist,
+                album: existing.album,
+                durationMs: existing.durationMs,
+                mimeType: existing.mimeType,
+                sizeBytes: sourceSize,
+                sha256: existing.sha256,
+                artworkColor: existing.artworkColor,
+                addedAt: existing.addedAt,
+              },
+              existing.uri,
+              existing.source,
+            );
+            emitTrack(repaired);
+            queueDurationProbe(repaired);
+            await deletePickerCacheCopy(pickedUri).catch(() => undefined);
+            return { track: repaired, duplicate: true };
+          }
+          await deleteLocalFile(staged.stagingUri);
+          queueDurationProbe(existing);
+          await deletePickerCacheCopy(pickedUri).catch(() => undefined);
+          return { track: existing, duplicate: true };
+        }
+
+        const extension = extensionFromUri(name || pickedUri);
+        const destination = `${tracksDirectory()}${digest}.${extension}`;
+        const metadata = importMetadataFor(digest, pickedUri, sourceSize, name, destination);
+
+        await promoteImportedAudio(staged.stagingUri, destination);
+        if (signal?.aborted) {
+          await deleteLocalFile(destination);
+          throw abortError();
+        }
+        onPhase('saving', 1);
+
+        const track: Track = {
+          id: digest,
+          title: options.title?.trim() || metadata.title,
+          artist: options.artist?.trim() || metadata.artist,
+          album: '',
+          durationMs: 0,
+          mimeType: metadata.mimeType,
+          sizeBytes: sourceSize,
+          sha256: digest,
+          artworkColor: metadata.artworkColor,
+          addedAt: Date.now(),
+        };
+        let stored: StoredTrack;
+        try {
+          stored = await insertTrack(track, destination, 'import');
+        } catch (error) {
+          await deleteLocalFile(destination);
+          throw error;
+        }
+        emitTrack(stored);
+        queueDurationProbe(stored);
         await deletePickerCacheCopy(pickedUri).catch(() => undefined);
-        return { track: repaired, duplicate: true };
-      }
-      queueDurationProbe(existing);
-      await deletePickerCacheCopy(pickedUri).catch(() => undefined);
-      return { track: existing, duplicate: true };
-    }
-
-    const extension = extensionFromUri(name || pickedUri);
-    const destination = `${tracksDirectory()}${digest}.${extension}`;
-    const metadata = importMetadataFor(digest, pickedUri, sourceSize, name, destination);
-
-    onPhase('copying', 0);
-    await stageImportedAudio(pickedUri, destination, sourceSize, {
-      ...(signal ? { signal } : {}),
-      onPhase: (phase, ratio) => onPhase(phase, ratio),
-    });
-    if (signal?.aborted) {
-      await deleteLocalFile(destination);
-      throw abortError();
-    }
-    onPhase('saving', 1);
-
-    const track: Track = {
-      id: digest,
-      title: options.title?.trim() || metadata.title,
-      artist: options.artist?.trim() || metadata.artist,
-      album: '',
-      durationMs: 0,
-      mimeType: metadata.mimeType,
-      sizeBytes: sourceSize,
-      sha256: digest,
-      artworkColor: metadata.artworkColor,
-      addedAt: Date.now(),
-    };
-    let stored: StoredTrack;
-    try {
-      stored = await insertTrack(track, destination, 'import');
-    } catch (error) {
-      await deleteLocalFile(destination);
-      throw error;
-    }
-    emitTrack(stored);
-    queueDurationProbe(stored);
-    await deletePickerCacheCopy(pickedUri).catch(() => undefined);
-    return { track: stored, duplicate: false };
-    },
-    signal,
-  );
+        return { track: stored, duplicate: false };
+      },
+      signal,
+    );
+  } finally {
+    // Idempotent: no-op after a successful move; cleans up verified
+    // duplicates, insert failures and cancellation paths.
+    await deleteLocalFile(staged.stagingUri).catch(() => undefined);
+    releaseImportStagingLease(staged.stagingUri);
+  }
 }
 
 export async function importTrack(
@@ -436,6 +440,7 @@ export async function ensureTrackDownloaded(
   trackUrlPath: string,
   onProgress?: (progress: DownloadProgress) => void,
   signal?: AbortSignal,
+  trace?: TransferTraceOptions,
 ): Promise<StoredTrack> {
   if (signal?.aborted) throw downloadAbortError();
   return withShaLock(
@@ -485,39 +490,103 @@ export async function ensureTrackDownloaded(
 
       const partUri = `${destination}.part`;
       const url = `${hostUrl}${trackUrlPath}`;
+      const metrics = trace
+        ? trace.metrics ??
+          new TransferMetrics('guest', {
+            ...(trace.traceId ? { traceId: trace.traceId } : {}),
+            ...(trace.clock ? { clock: trace.clock } : {}),
+          })
+        : null;
       try {
-        await downloadTrackFile(url, partUri, track.sizeBytes, onProgress, signal);
-      } catch (error) {
-        if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
-          throw downloadAbortError();
+        const progressState: { last: DownloadProgress | null } = { last: null };
+        let lastProgressAt = 0;
+        const reportProgress = onProgress
+          ? (progress: DownloadProgress) => {
+              progressState.last = progress;
+              const now = Date.now();
+              // Keep React updates bounded while still showing real chunk
+              // progress. The final 100% event is sent only after verification.
+              if (lastProgressAt > 0 && now - lastProgressAt < 100 && progress.ratio < 1) {
+                return;
+              }
+              lastProgressAt = now;
+              // Keep the UI short of 100% until the streaming checksum has been
+              // compared with the host fingerprint below.
+              const ratio = Math.min(0.99, Math.max(0, progress.ratio));
+              onProgress({ ...progress, ratio });
+            }
+          : undefined;
+        let download: Awaited<ReturnType<typeof downloadTrackFile>>;
+        try {
+          download = await downloadTrackFile(
+            url,
+            partUri,
+            track.sizeBytes,
+            reportProgress,
+            signal,
+            metrics,
+          );
+        } catch (error) {
+          if (signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+            throw downloadAbortError();
+          }
+          if (error instanceof Error && error.name === 'DownloadCorruptError') {
+            // The host's response was incompatible with the advertised byte range;
+            // a partial assembled from it cannot be resumed safely.
+            await deleteLocalFile(partUri);
+          }
+          throw error;
         }
-        if (error instanceof Error && error.name === 'DownloadCorruptError') {
-          // The host's response was incompatible with the advertised byte range;
-          // a partial assembled from it cannot be resumed safely.
+        if (signal?.aborted) throw downloadAbortError();
+
+        // The sink hashed the partial file incrementally (including any bytes
+        // resumed from an earlier attempt), so verification is complete without
+        // re-reading the entire download from disk.
+        const verified =
+          download.bytesWritten === track.sizeBytes &&
+          download.sha256.toLowerCase() === track.sha256.toLowerCase();
+        if (signal?.aborted) throw downloadAbortError();
+        if (!verified) {
+          logDiagnostic(
+            'download',
+            `Downloaded file failed SHA-256 verification for "${track.title}"`,
+            partUri,
+          );
           await deleteLocalFile(partUri);
+          throw new Error(
+            'The downloaded file did not match the host fingerprint. Tap retry to download it again.',
+          );
         }
-        throw error;
-      }
-      if (signal?.aborted) throw downloadAbortError();
 
-      const verified = await verifyTrackFile(partUri, track.sizeBytes, track.sha256, signal);
-      if (signal?.aborted) throw downloadAbortError();
-      if (!verified) {
-        logDiagnostic(
-          'download',
-          `Downloaded file failed SHA-256 verification for "${track.title}"`,
-          partUri,
-        );
-        await deleteLocalFile(partUri);
-        throw new Error(
-          'The downloaded file did not match the host fingerprint. Tap retry to download it again.',
-        );
+        if (metrics) {
+          await metrics.measure('guestPromote', track.sizeBytes, () =>
+            promoteDownloadedFile(partUri, destination),
+          );
+        } else {
+          await promoteDownloadedFile(partUri, destination);
+        }
+        const stored = metrics
+          ? await metrics.measure('guestSqliteInsert', track.sizeBytes, () =>
+              insertTrack(track, destination, 'download'),
+            )
+          : await insertTrack(track, destination, 'download');
+        emitTrack(stored);
+        onProgress?.({
+          bytesWritten: track.sizeBytes,
+          totalBytes: track.sizeBytes,
+          ratio: 1,
+          ...(progressState.last ? { resumedFrom: progressState.last.resumedFrom } : {}),
+        });
+        return stored;
+      } finally {
+        if (metrics && trace?.onComplete) {
+          try {
+            trace.onComplete(metrics.snapshot());
+          } catch {
+            // Trace listeners must never affect download results.
+          }
+        }
       }
-
-      await promoteDownloadedFile(partUri, destination);
-      const stored = await insertTrack(track, destination, 'download');
-      emitTrack(stored);
-      return stored;
     },
     signal,
   );

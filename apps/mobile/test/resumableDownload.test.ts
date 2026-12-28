@@ -353,6 +353,90 @@ describe('downloadWithResume', () => {
     expect(sink.data.byteLength).toBe(3);
   });
 
+  it('rejects a response whose Content-Length disagrees with the expected bytes', async () => {
+    let reads = 0;
+    let cancelled = 0;
+    await expect(
+      downloadWithResume({
+        url: 'http://host/bad-length',
+        expectedBytes: 10,
+        openSink: async () => new MemorySink(),
+        maxAttempts: 1,
+        fetchImpl: async () => ({
+          status: 200,
+          headers: {
+            get: (name: string) => (name.toLowerCase() === 'content-length' ? '4' : null),
+          },
+          body: {
+            getReader: () => {
+              reads += 1;
+              return {
+                read: async () => ({ done: true as const }),
+                releaseLock: () => undefined,
+              };
+            },
+            cancel: async () => {
+              cancelled += 1;
+            },
+          },
+        }),
+      }),
+    ).rejects.toBeInstanceOf(DownloadCorruptError);
+    expect(reads).toBe(0);
+    expect(cancelled).toBe(1);
+  });
+
+  it('rejects a resumed 206 whose Content-Range disagrees with the expected representation', async () => {
+    const contentRanges = [
+      { header: 'bytes 4-19/30', length: '16', chunks: ['x'.repeat(16)] },
+      { header: 'bytes 4-15/20', length: '12', chunks: ['x'.repeat(12), 'y'.repeat(4)] },
+    ];
+    for (const contentRange of contentRanges) {
+      let requests = 0;
+      let reads = 0;
+      const sink = new MemorySink();
+      sink.data = bytes('abcd');
+      await expect(
+        downloadWithResume({
+          url: 'http://host/bad-range',
+          expectedBytes: 20,
+          openSink: async () => sink,
+          maxAttempts: 1,
+          fetchImpl: async () => {
+            requests += 1;
+            let index = 0;
+            return {
+              status: 206,
+              headers: {
+                get: (name: string) => {
+                  if (name.toLowerCase() === 'content-range') return contentRange.header;
+                  if (name.toLowerCase() === 'content-length') return contentRange.length;
+                  return null;
+                },
+              },
+              body: {
+                getReader: () => ({
+                  read: async () => {
+                    reads += 1;
+                    const next = contentRange.chunks[index++];
+                    return next === undefined
+                      ? { done: true as const }
+                      : { done: false as const, value: bytes(next) };
+                  },
+                  releaseLock: () => undefined,
+                }),
+                cancel: async () => undefined,
+              },
+            };
+          },
+        }),
+      ).rejects.toBeInstanceOf(DownloadCorruptError);
+      expect(requests).toBe(1);
+      expect(reads).toBe(0);
+      expect(new TextDecoder().decode(sink.data)).toBe('abcd');
+    }
+  });
+
   it('reports HTTP failures with a retryable flag', () => {
     expect(new DownloadHttpError(503, 'u').retryable).toBe(true);
     expect(new DownloadHttpError(429, 'u').retryable).toBe(true);
