@@ -3,16 +3,35 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useS
 import {
   clearJoinHistory,
   getDisplayName,
+  getSetting,
   initDatabase,
   listJoinHistory,
   listTracks,
   setDisplayName as persistDisplayName,
-  updateTrack as persistTrackMetadata,
+  setSetting,
   type JoinHistoryEntry,
   type StoredTrack,
 } from '@/lib/db';
 import { configureAudio } from '@/lib/audio';
-import { importTrack, removeTrack as removeStoredTrack } from '@/lib/library';
+import { cleanupOrphanImportStagingFiles } from '@/lib/files';
+import {
+  importTrackDetailed,
+  removeTrack as removeStoredTrack,
+  queueDurationProbe,
+  subscribeLibraryUpdates,
+  updateTrackMetadata,
+} from '@/lib/library';
+import {
+  runImportBatch,
+  type ImportBatchResult,
+  type ImportProgressSnapshot,
+  type ImportSource,
+} from '@/lib/importQueue';
+import {
+  DEFAULT_PREFETCH_POLICY,
+  normalizePrefetchPolicy,
+  type PrefetchPolicy,
+} from '@/lib/manifestSync';
 
 interface AppContextValue {
   ready: boolean;
@@ -20,9 +39,19 @@ interface AppContextValue {
   setDisplayName: (name: string) => Promise<void>;
   tracks: StoredTrack[];
   recent: JoinHistoryEntry[];
+  prefetchPolicy: PrefetchPolicy;
+  setPrefetchPolicy: (policy: PrefetchPolicy) => Promise<void>;
   refresh: () => Promise<void>;
   refreshRecent: () => Promise<void>;
   importAudio: (uri: string, name?: string) => Promise<StoredTrack>;
+  importFiles: (
+    sources: readonly ImportSource[],
+    options?: {
+      concurrency?: number;
+      signal?: AbortSignal;
+      onProgress?: (snapshot: ImportProgressSnapshot) => void;
+    },
+  ) => Promise<ImportBatchResult<StoredTrack>>;
   removeAudio: (track: StoredTrack) => Promise<void>;
   editTrack: (id: string, patch: { title?: string; artist?: string }) => Promise<void>;
   clearRecent: () => Promise<void>;
@@ -35,6 +64,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [displayName, setDisplayNameState] = useState('');
   const [tracks, setTracks] = useState<StoredTrack[]>([]);
   const [recent, setRecent] = useState<JoinHistoryEntry[]>([]);
+  const [prefetchPolicy, setPrefetchPolicyState] = useState<PrefetchPolicy>(
+    DEFAULT_PREFETCH_POLICY,
+  );
 
   const refresh = useCallback(async () => {
     setTracks(await listTracks());
@@ -45,21 +77,46 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setRecent(await listJoinHistory());
   }, []);
 
+  // Storage/background-probe/download updates are emitted as tracks change.
+  useEffect(
+    () =>
+      subscribeLibraryUpdates((track) => {
+        setTracks((previous) => {
+          const index = previous.findIndex((item) => item.id === track.id);
+          if (index >= 0) {
+            const next = [...previous];
+            next[index] = track;
+            return next;
+          }
+          return [track, ...previous];
+        });
+      }),
+    [],
+  );
+
   useEffect(() => {
     let alive = true;
     (async () => {
       try {
         await initDatabase();
         await configureAudio();
-        const [name, loadedTracks, loadedRecent] = await Promise.all([
+        const [name, loadedTracks, loadedRecent, savedPrefetchPolicy] = await Promise.all([
           getDisplayName(),
           listTracks(),
           listJoinHistory(),
+          getSetting('prefetchPolicy'),
         ]);
+        await cleanupOrphanImportStagingFiles();
         if (!alive) return;
         setDisplayNameState(name);
         setTracks(loadedTracks);
         setRecent(loadedRecent);
+        setPrefetchPolicyState(normalizePrefetchPolicy(savedPrefetchPolicy));
+        // Fill in durations for tracks imported by older builds or whose
+        // background probe timed out, without blocking app startup.
+        for (const track of loadedTracks) {
+          if (track.durationMs <= 0) queueDurationProbe(track);
+        }
       } catch (error) {
         console.warn('JamSync init failed', error);
       } finally {
@@ -77,21 +134,47 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setDisplayNameState(clean);
   }, []);
 
+  const setPrefetchPolicy = useCallback(async (policy: PrefetchPolicy) => {
+    const normalized = normalizePrefetchPolicy(policy);
+    await setSetting('prefetchPolicy', normalized);
+    setPrefetchPolicyState(normalized);
+  }, []);
+
   const importAudio = useCallback(async (uri: string, name?: string) => {
-    const stored = await importTrack(uri, name);
+    const result = await importTrackDetailed(uri, name);
+    return result.track;
+  }, []);
+
+  const importFiles = useCallback<
+    AppContextValue['importFiles']
+  >(async (sources, options = {}) => {
+    const { concurrency, signal, onProgress } = options;
+    const result = await runImportBatch<StoredTrack>(
+      sources,
+      (item, context) =>
+        importTrackDetailed(item.uri, item.name, {
+          ...(context.signal ? { signal: context.signal } : {}),
+          onPhase: context.onPhase,
+        }),
+      {
+        ...(concurrency !== undefined ? { concurrency } : {}),
+        ...(signal ? { signal } : {}),
+        ...(onProgress ? { onProgress } : {}),
+      },
+    );
+    // One library read after the whole batch instead of one per imported file.
     setTracks(await listTracks());
-    return stored;
+    return result;
   }, []);
 
   const removeAudio = useCallback(async (track: StoredTrack) => {
     await removeStoredTrack(track);
-    setTracks(await listTracks());
+    setTracks((previous) => previous.filter((item) => item.id !== track.id));
   }, []);
 
   const editTrack = useCallback(
     async (id: string, patch: { title?: string; artist?: string }) => {
-      await persistTrackMetadata(id, patch);
-      setTracks(await listTracks());
+      await updateTrackMetadata(id, patch);
     },
     [],
   );
@@ -108,9 +191,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setDisplayName,
       tracks,
       recent,
+      prefetchPolicy,
+      setPrefetchPolicy,
       refresh,
       refreshRecent,
       importAudio,
+      importFiles,
       removeAudio,
       editTrack,
       clearRecent,
@@ -121,9 +207,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setDisplayName,
       tracks,
       recent,
+      prefetchPolicy,
+      setPrefetchPolicy,
       refresh,
       refreshRecent,
       importAudio,
+      importFiles,
       removeAudio,
       editTrack,
       clearRecent,

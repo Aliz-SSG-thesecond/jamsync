@@ -150,12 +150,25 @@ const summary: SessionSummary = {
 
 const servers: JamSyncServer[] = [];
 
-async function startServer(): Promise<FakeSocket> {
+async function startServer(
+  getManifest?: () => {
+    v: 1;
+    sessionId: string;
+    tracks: {
+      id: string;
+      sha256: string;
+      sizeBytes: number;
+      mimeType: string;
+      durationMs: number;
+    }[];
+  },
+): Promise<FakeSocket> {
   const server = new JamSyncServer({
     port: 8765,
     getSummary: () => summary,
     getPlayback: () => ({ track: null, state: null, queue: [] }),
     getTrack: () => null,
+    ...(getManifest ? { getManifest } : {}),
   });
   servers.push(server);
   await server.start();
@@ -245,6 +258,35 @@ describe('JamSyncServer request handling', () => {
     expect(body.id).toBe('session-1');
     expect(body.guestCount).toBe(0);
     expect(body.state).toBeNull();
+  });
+
+  it('serves a lightweight manifest with no filenames or titles', async () => {
+    const sha = 'a'.repeat(64);
+    const manifest = {
+      v: 1 as const,
+      sessionId: 'session-1',
+      tracks: [
+        { id: sha, sha256: sha, sizeBytes: 1234, mimeType: 'audio/mpeg', durationMs: 5000 },
+      ],
+    };
+    const socket = await startServer(() => manifest);
+    feed(socket, 'GET /manifest HTTP/1.1\r\nHost: 192.168.1.5:8765\r\n\r\n');
+    const response = socket.responseText();
+    expect(response.startsWith('HTTP/1.1 200 OK')).toBe(true);
+    const body = JSON.parse(response.split('\r\n\r\n')[1] ?? '') as typeof manifest;
+    expect(body).toEqual(manifest);
+    expect(response).not.toContain('title');
+    expect(response).not.toContain('uri');
+  });
+
+  it('returns an empty manifest when the host does not provide one', async () => {
+    const socket = await startServer();
+    feed(socket, 'GET /manifest HTTP/1.1\r\nHost: x\r\n\r\n');
+    const response = socket.responseText();
+    expect(response.startsWith('HTTP/1.1 200 OK')).toBe(true);
+    const body = JSON.parse(response.split('\r\n\r\n')[1] ?? '') as { sessionId: string; tracks: unknown[] };
+    expect(body.sessionId).toBe('session-1');
+    expect(body.tracks).toEqual([]);
   });
 
   it('rejects a malformed query string with 400 instead of crashing', async () => {

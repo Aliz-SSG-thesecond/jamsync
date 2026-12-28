@@ -9,7 +9,8 @@
   "scripts": {
     "test": "npm run test -w @jamsync/core && npm run test -w @jamsync/mobile",
     "typecheck": "npm run typecheck -w @jamsync/core && npm run typecheck -w @jamsync/mobile",
-    "lint": "npm run lint -w @jamsync/mobile"
+    "lint": "npm run lint -w @jamsync/mobile",
+    "benchmark": "npm run benchmark -w @jamsync/mobile"
   },
   "devDependencies": {
     "typescript": "~6.0.3"

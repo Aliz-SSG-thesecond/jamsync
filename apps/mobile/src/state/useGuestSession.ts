@@ -2,13 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, type AppStateStatus } from 'react-native';
 import NetInfo from '@react-native-community/netinfo';
 import * as Crypto from 'expo-crypto';
-import { useAudioPlayer } from 'expo-audio';
+import { useAudioPlayer, useAudioPlayerStatus } from 'expo-audio';
 
 import {
   ClockSynchronizer,
   OUTPUT_DELAY,
   PROTOCOL_VERSION,
   SyncController,
+  libraryManifestSchema,
   makeId,
   parseServerMessage,
   positionAtHostTimeWithOutputDelay,
@@ -17,6 +18,7 @@ import {
   type ClientMessage,
   type Guest,
   type HostChangeReason,
+  type LibraryManifest,
   type PlaybackState,
   type ResyncReason,
   type ServerMessage,
@@ -26,10 +28,22 @@ import {
 } from '@jamsync/core';
 
 import { attachLockScreen, detachLockScreen } from '@/lib/audio';
-import { getDisplayName, getSetting, recordJoin, setSetting, type StoredTrack } from '@/lib/db';
+import { getDisplayName, getSetting, getTrackBySha, recordJoin, setSetting, type StoredTrack } from '@/lib/db';
 import { describeError, logDiagnostic } from '@/lib/diagnostics';
-import { ensureTrackDownloaded, getOrCreateGuestId } from '@/lib/library';
+import { fileMatchesSize } from '@/lib/files';
+import {
+  ensureTrackDownloaded,
+  getOrCreateGuestId,
+  invalidateCorruptCachedTrack,
+} from '@/lib/library';
 import { bindGuestTrafficToWifiAsync, releaseGuestTrafficBindingAsync } from '@/lib/localIp';
+import {
+  DEFAULT_PREFETCH_POLICY,
+  PREFETCH_CONCURRENCY,
+  normalizePrefetchPolicy,
+  planLibraryTransfer,
+  type PrefetchPolicy,
+} from '@/lib/manifestSync';
 import { trackEndpoint } from '@/lib/track';
 
 export type GuestPhase =
@@ -52,6 +66,8 @@ export interface GuestSessionParams {
   hostName?: string;
   /** Additional resolved IPv4 addresses for the same host (mDNS A records). */
   hosts?: string[];
+  /** Queue prefetch policy; when omitted the saved preference is read at boot. */
+  prefetchPolicy?: PrefetchPolicy;
 }
 
 export interface QueueTrackReadiness {
@@ -189,6 +205,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     hostName: routeHostName,
     sessionId: routeSessionId,
     hosts,
+    prefetchPolicy: routePrefetchPolicy,
   } = params;
   const fallbackBaseUrl = `http://${host}:${port}`;
   const origins = useMemo(() => buildOrigins(host, port, hosts), [host, port, hosts]);
@@ -200,6 +217,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
   // WebSocket use this exact address rather than the first mDNS candidate.
   const originRef = useRef(origins[0] ?? fallbackBaseUrl);
   const player = useAudioPlayer(null, { updateInterval: 100 });
+  const playerStatus = useAudioPlayerStatus(player);
 
   const [phase, setPhase] = useState<GuestPhase>('connecting');
   const [reconnecting, setReconnecting] = useState(false);
@@ -262,14 +280,21 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
   const trackRef = useRef<Track | null>(null);
   const localTrackRef = useRef<StoredTrack | null>(null);
   const loadedTrackIdRef = useRef<string | null>(null);
+  const loadTrackRef = useRef<(track: Track) => void>(() => undefined);
+  const playbackFailureRef = useRef<string | null>(null);
+  const lastHandledPlayerErrorRef = useRef<string | null>(null);
   const hostStateRef = useRef<PlaybackState | null>(null);
   const loadSeqRef = useRef(0);
   const currentLoadingRef = useRef(false);
   const currentLoadAbortRef = useRef<AbortController | null>(null);
-  const prefetchAbortRef = useRef<AbortController | null>(null);
+  const prefetchControllersRef = useRef(new Map<string, AbortController>());
   const prefetchRunRef = useRef<Promise<void> | null>(null);
   const prefetchGenRef = useRef(0);
-  const prefetchTrackIdRef = useRef<string | null>(null);
+  const prefetchPolicyRef = useRef<PrefetchPolicy>(
+    normalizePrefetchPolicy(routePrefetchPolicy ?? DEFAULT_PREFETCH_POLICY),
+  );
+  const manifestRef = useRef<LibraryManifest | null>(null);
+  const manifestAbortRef = useRef<AbortController | null>(null);
   const queueRef = useRef<Track[]>([]);
   const readyIdsRef = useRef(new Set<string>());
   const failedIdsRef = useRef(new Set<string>());
@@ -532,83 +557,204 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     [],
   );
 
+  /** Abort every background prefetch socket and optionally reset UI state. */
+  const abortPrefetchControllers = useCallback(
+    (resetReadiness: boolean) => {
+      const ids = [...prefetchControllersRef.current.keys()];
+      for (const controller of prefetchControllersRef.current.values()) {
+        try {
+          controller.abort();
+        } catch {
+          // Ignore abort races.
+        }
+      }
+      prefetchControllersRef.current.clear();
+      if (resetReadiness) {
+        for (const id of ids) {
+          if (!readyIdsRef.current.has(id) && !failedIdsRef.current.has(id)) {
+            updateReadiness(id, { state: 'queued', progress: 0 });
+          }
+        }
+      }
+    },
+    [updateReadiness],
+  );
+
   /**
-   * Stop the background prefetch and wait for it to release the single
-   * download slot. The current track's download always takes priority so two
-   * transfers never compete on a weak hotspot link.
+   * Stop background prefetches and wait until their aborted fetches release
+   * the connection. The current track's download always takes priority so
+   * transfers never compete with playback startup on a weak hotspot link.
    */
   const cancelPrefetchAsync = useCallback(async () => {
     prefetchGenRef.current += 1;
-    prefetchAbortRef.current?.abort();
+    abortPrefetchControllers(true);
     const running = prefetchRunRef.current;
     if (running) await running.catch(() => undefined);
-    const abortedId = prefetchTrackIdRef.current;
-    prefetchTrackIdRef.current = null;
-    if (abortedId) {
-      updateReadiness(abortedId, { state: 'queued', progress: 0 });
-    }
-  }, [updateReadiness]);
+  }, [abortPrefetchControllers]);
 
+  /**
+   * Reconcile the host manifest/local library by SHA-256 and run the selected
+   * prefetch policy with at most two bounded background workers. The current
+   * track is never prefetched here: loadTrack fetches it first, then calls
+   * this. Queue edits, policy changes and manifest refreshes bump the
+   * generation and abort stale transfers (partial `.part` files survive).
+   */
   const beginPrefetch = useCallback(() => {
     if (!mountedRef.current || endedRef.current) return;
+    const previousRun = prefetchRunRef.current;
     prefetchGenRef.current += 1;
     const gen = prefetchGenRef.current;
-    prefetchAbortRef.current?.abort();
-    const previous = prefetchRunRef.current;
+    abortPrefetchControllers(true);
+    const policy = prefetchPolicyRef.current;
+    if (policy === 'disabled') return;
+
     const run = (async () => {
-      if (previous) await previous.catch(() => undefined);
-      while (gen === prefetchGenRef.current && mountedRef.current && !endedRef.current) {
-        if (currentLoadingRef.current) return;
-        const next = queueRef.current.find(
-          (item) =>
-            item.id !== trackRef.current?.id &&
-            !readyIdsRef.current.has(item.id) &&
-            !failedIdsRef.current.has(item.id),
-        );
-        if (!next) return;
-        const controller = new AbortController();
-        prefetchAbortRef.current = controller;
-        prefetchTrackIdRef.current = next.id;
-        updateReadiness(next.id, { state: 'downloading', progress: 0 });
-        logDiagnostic('download', `Background download for "${next.title}"`);
-        try {
-          await ensureTrackDownloaded(
-            next,
-            originRef.current,
-            trackEndpoint(next.id),
-            (progress) => {
-              if (gen !== prefetchGenRef.current || controller.signal.aborted) return;
-              updateReadiness(next.id, {
-                state: 'downloading',
-                progress: Math.max(0, Math.min(1, progress.ratio)),
-              });
-            },
-            controller.signal,
-          );
-          if (controller.signal.aborted || gen !== prefetchGenRef.current) return;
-          readyIdsRef.current.add(next.id);
-          failedIdsRef.current.delete(next.id);
-          updateReadiness(next.id, { state: 'ready', progress: 1 });
-          logDiagnostic('download', `Background download ready "${next.title}"`);
-        } catch (e) {
-          if (controller.signal.aborted || gen !== prefetchGenRef.current) return;
-          const detail = describeError(e);
-          logDiagnostic('download', `Background download failed for "${next.title}"`, detail);
-          failedIdsRef.current.add(next.id);
-          updateReadiness(next.id, { state: 'error', progress: 0, error: detail });
-          // Continue with later queued tracks; this one is retried with
-          // priority if the host actually advances to it.
-        } finally {
-          if (prefetchAbortRef.current === controller) prefetchAbortRef.current = null;
-          if (prefetchTrackIdRef.current === next.id) prefetchTrackIdRef.current = null;
+      // Never overlap with a previous generation still unwinding its abort.
+      if (previousRun) await previousRun.catch(() => undefined);
+      if (gen !== prefetchGenRef.current || !mountedRef.current || endedRef.current) return;
+      // Confirm local matches against the actual file, not just the DB row.
+      const confirmedLocalShas: string[] = [];
+      for (const item of queueRef.current) {
+        if (gen !== prefetchGenRef.current || !mountedRef.current || endedRef.current) return;
+        const stored = await getTrackBySha(item.sha256).catch(() => null);
+        if (stored && (await fileMatchesSize(stored.uri, item.sizeBytes))) {
+          confirmedLocalShas.push(item.sha256);
+          if (!readyIdsRef.current.has(item.id)) {
+            readyIdsRef.current.add(item.id);
+            updateReadiness(item.id, { state: 'ready', progress: 1 });
+          }
         }
       }
+      if (gen !== prefetchGenRef.current || !mountedRef.current || endedRef.current) return;
+      if (currentLoadingRef.current) return;
+
+      const plan = planLibraryTransfer({
+        manifest: manifestRef.current,
+        localSha256: confirmedLocalShas,
+        currentTrack: trackRef.current,
+        queue: queueRef.current,
+        policy,
+      });
+      for (const issue of plan.issues) {
+        if (!readyIdsRef.current.has(issue.trackId) && !failedIdsRef.current.has(issue.trackId)) {
+          logDiagnostic('download', `Manifest comparison: ${issue.message}`, issue.trackId);
+          updateReadiness(issue.trackId, {
+            state: 'error',
+            progress: 0,
+            error: issue.message,
+          });
+        }
+      }
+
+      const eligible = plan.prefetch.filter(
+        (item) => !readyIdsRef.current.has(item.id) && !failedIdsRef.current.has(item.id),
+      );
+      if (eligible.length === 0 || currentLoadingRef.current) return;
+
+      let cursor = 0;
+      const worker = async () => {
+        while (gen === prefetchGenRef.current && mountedRef.current && !endedRef.current) {
+          if (currentLoadingRef.current) return;
+          const next = eligible[cursor];
+          cursor += 1;
+          if (!next) return;
+          if (readyIdsRef.current.has(next.id) || failedIdsRef.current.has(next.id)) continue;
+
+          const controller = new AbortController();
+          prefetchControllersRef.current.set(next.id, controller);
+          updateReadiness(next.id, { state: 'downloading', progress: 0 });
+          logDiagnostic('download', `Background download for "${next.title}"`);
+          try {
+            await ensureTrackDownloaded(
+              next,
+              originRef.current,
+              trackEndpoint(next.id),
+              (progress) => {
+                if (gen !== prefetchGenRef.current || controller.signal.aborted) return;
+                updateReadiness(next.id, {
+                  state: 'downloading',
+                  progress: Math.max(0, Math.min(1, progress.ratio)),
+                });
+              },
+              controller.signal,
+            );
+            if (controller.signal.aborted || gen !== prefetchGenRef.current) return;
+            readyIdsRef.current.add(next.id);
+            failedIdsRef.current.delete(next.id);
+            updateReadiness(next.id, { state: 'ready', progress: 1 });
+            logDiagnostic('download', `Background download ready "${next.title}"`);
+          } catch (e) {
+            if (controller.signal.aborted || gen !== prefetchGenRef.current) return;
+            const detail = describeError(e);
+            logDiagnostic('download', `Background download failed for "${next.title}"`, detail);
+            failedIdsRef.current.add(next.id);
+            updateReadiness(next.id, { state: 'error', progress: 0, error: detail });
+          } finally {
+            if (prefetchControllersRef.current.get(next.id) === controller) {
+              prefetchControllersRef.current.delete(next.id);
+            }
+          }
+        }
+      };
+
+      const workerCount = Math.min(PREFETCH_CONCURRENCY, eligible.length);
+      const workers: Promise<void>[] = [];
+      for (let index = 0; index < workerCount; index += 1) workers.push(worker());
+      // `workerCount` is bounded (PREFETCH_CONCURRENCY = 2).
+      await Promise.allSettled(workers);
     })();
+
     prefetchRunRef.current = run;
-    void run.finally(() => {
+    const clearRun = () => {
       if (prefetchRunRef.current === run) prefetchRunRef.current = null;
-    });
-  }, [updateReadiness]);
+    };
+    void run.then(clearRun, clearRun);
+  }, [abortPrefetchControllers, updateReadiness]);
+
+  useEffect(() => {
+    if (routePrefetchPolicy === undefined) return;
+    const normalized = normalizePrefetchPolicy(routePrefetchPolicy);
+    if (prefetchPolicyRef.current === normalized) return;
+    prefetchPolicyRef.current = normalized;
+    logDiagnostic('download', `Prefetch policy set to ${normalized}`);
+    beginPrefetch();
+  }, [routePrefetchPolicy, beginPrefetch]);
+
+  /**
+   * Fetch the host's lightweight SHA-256 manifest (`GET /manifest`). Hosts
+   * that pre-date the endpoint return 404; matching then falls back to queue
+   * metadata while still refusing filename-based transfers. A valid manifest
+   * is authoritative: upcoming entries absent from it are not prefetched.
+   */
+  const refreshManifest = useCallback(async () => {
+    manifestAbortRef.current?.abort();
+    const controller = new AbortController();
+    manifestAbortRef.current = controller;
+    const origin = originRef.current;
+    const timer = setTimeout(() => controller.abort(), SESSION_FETCH_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${origin}/manifest`, {
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
+      if (!response.ok) return;
+      const raw = (await response.json()) as unknown;
+      const parsed = libraryManifestSchema.safeParse(raw);
+      if (!parsed.success) {
+        logDiagnostic('download', 'Host manifest was not valid JSON/protocol', origin);
+        return;
+      }
+      if (sessionIdRef.current && parsed.data.sessionId !== sessionIdRef.current) return;
+      manifestRef.current = parsed.data;
+      logDiagnostic('download', `Host manifest loaded (${parsed.data.tracks.length} tracks)`);
+      beginPrefetch();
+    } catch {
+      // Manifest is an optimization; the session continues with queue metadata.
+    } finally {
+      clearTimeout(timer);
+      if (manifestAbortRef.current === controller) manifestAbortRef.current = null;
+    }
+  }, [beginPrefetch]);
 
   const updateQueue = useCallback(
     (tracks: Track[]) => {
@@ -645,6 +791,61 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
   );
 
   /* ----------------------------- playback ----------------------------- */
+
+  /**
+   * The load fast path trusts the cached file's byte size, so an audio decode
+   * or open failure triggers a one-time SHA-256 verification. Only a cached
+   * file that is actually corrupt is removed and refetched; a valid file that
+   * this phone cannot decode is surfaced as a playback error instead.
+   */
+  const handlePlaybackFailure = useCallback(
+    async (failedTrack: Track, failedUri: string, detail: string) => {
+      if (!mountedRef.current || endedRef.current) return;
+      const key = `${failedTrack.id}:${failedUri}`;
+      if (playbackFailureRef.current === key) return;
+      playbackFailureRef.current = key;
+      logDiagnostic(
+        'download',
+        `Playback failed for "${failedTrack.title}"`,
+        `${failedUri}: ${detail}`,
+      );
+      loadedTrackIdRef.current = null;
+      localTrackRef.current = null;
+      setLocalTrack(null);
+      try {
+        player.pause();
+      } catch {
+        // Ignore pause errors while the source is failing.
+      }
+      let removed = false;
+      try {
+        removed = await invalidateCorruptCachedTrack(failedTrack);
+      } catch (e) {
+        logDiagnostic(
+          'download',
+          `Could not verify cached file for "${failedTrack.title}"`,
+          describeError(e),
+        );
+      }
+      if (!mountedRef.current || endedRef.current) return;
+      if (removed) {
+        playbackFailureRef.current = null;
+        logDiagnostic(
+          'download',
+          `Cached file was corrupt; downloading "${failedTrack.title}" again`,
+        );
+        loadTrackRef.current(failedTrack);
+        return;
+      }
+      reportError(
+        'download',
+        `Couldn't play "${failedTrack.title}" on this phone.`,
+        `${failedUri}: ${detail}`,
+      );
+      setPhase('error');
+    },
+    [player, reportError],
+  );
 
   const loadTrack = useCallback(
     async (nextTrack: Track) => {
@@ -708,15 +909,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
             attachLockScreen(player, nextTrack);
             player.setPlaybackRate(1, 'medium');
           } catch (e) {
-            const detail = describeError(e);
-            logDiagnostic('download', 'Could not open the downloaded track', detail);
-            reportError(
-              'download',
-              'Could not play the downloaded track on this phone.',
-              `${local.uri}: ${detail}`,
-            );
-            setPhase('error');
-            fatalRef.current = true;
+            void handlePlaybackFailure(nextTrack, local.uri, describeError(e));
             return;
           }
           loadedTrackIdRef.current = nextTrack.id;
@@ -760,8 +953,37 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
         }
       }
     },
-    [beginPrefetch, cancelPrefetchAsync, controller, flushPending, player, reportError],
+    [
+      beginPrefetch,
+      cancelPrefetchAsync,
+      controller,
+      flushPending,
+      handlePlaybackFailure,
+      player,
+      reportError,
+    ],
   );
+
+  useEffect(() => {
+    loadTrackRef.current = (track) => {
+      void loadTrack(track);
+    };
+  }, [loadTrack]);
+
+  // Native open/decode failures arrive asynchronously on AudioStatus.error.
+  useEffect(() => {
+    const message = playerStatus.error;
+    if (!message) {
+      lastHandledPlayerErrorRef.current = null;
+      return;
+    }
+    if (lastHandledPlayerErrorRef.current === message) return;
+    const current = trackRef.current;
+    const local = localTrackRef.current;
+    if (!current || !local || loadedTrackIdRef.current !== current.id) return;
+    lastHandledPlayerErrorRef.current = message;
+    void handlePlaybackFailure(current, local.uri, message);
+  }, [handlePlaybackFailure, playerStatus.error]);
 
   const reasonForHostChange = useCallback((reason: HostChangeReason | 'welcome'): ResyncReason => {
     switch (reason) {
@@ -859,7 +1081,8 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
           startBurst(gen, null);
           if (message.track) {
             const changed = trackRef.current?.id !== message.track.id;
-            if (changed) {
+            const loaded = loadedTrackIdRef.current === message.track.id;
+            if (changed || (!loaded && !currentLoadingRef.current)) {
               trackRef.current = message.track;
               setTrack(message.track);
               if (message.state) {
@@ -1272,6 +1495,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
           }).catch(() => undefined);
         }
         openSocket(gen);
+        void refreshManifest();
       } catch (e) {
         const failure =
           e instanceof GuestConnectFailure
@@ -1308,6 +1532,7 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
       host,
       openSocket,
       port,
+      refreshManifest,
       reportError,
       resolveSession,
       routeHostName,
@@ -1397,8 +1622,9 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
       }
       pendingPings.clear();
       prefetchGenRef.current += 1;
-      prefetchAbortRef.current?.abort();
-      prefetchAbortRef.current = null;
+      abortPrefetchControllers(false);
+      manifestAbortRef.current?.abort();
+      manifestAbortRef.current = null;
       currentLoadAbortRef.current?.abort();
       currentLoadAbortRef.current = null;
       if (seekWaitRef.current) {
@@ -1498,6 +1724,8 @@ export function useGuestSession(params: GuestSessionParams): GuestSessionEngine 
     endedRef.current = false;
     fatalRef.current = false;
     reconnectAttemptRef.current = 0;
+    playbackFailureRef.current = null;
+    lastHandledPlayerErrorRef.current = null;
     clearError();
     setEndedReason(null);
     setReconnecting(false);

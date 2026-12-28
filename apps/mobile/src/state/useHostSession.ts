@@ -5,8 +5,9 @@ import * as Crypto from 'expo-crypto';
 import { useAudioPlayer, useAudioPlayerStatus, type AudioPlayer } from 'expo-audio';
 
 import {
-  PROTOCOL_VERSION,
   HostPlayback,
+  PROTOCOL_VERSION,
+  buildLibraryManifest,
   makeId,
   reconcileHostPlayer,
   type Guest,
@@ -96,6 +97,7 @@ export function useHostSession({
   const finishHandledRef = useRef(false);
   const endedRef = useRef(false);
   const mountedRef = useRef(true);
+  const lastPlayerErrorRef = useRef<string | null>(null);
 
   const [status, setStatus] = useState<HostStatus>('starting');
   const [error, setError] = useState<string | null>(null);
@@ -192,6 +194,7 @@ export function useHostSession({
         attachLockScreen(player, pub);
         void player.seekTo(startAtMs / 1000).catch(() => undefined);
         if (autoplay) player.play();
+        setError(null);
       } catch (e) {
         setError(e instanceof Error ? e.message : 'Could not open the audio file');
       }
@@ -205,6 +208,31 @@ export function useHostSession({
     },
     [advertise, markCommand, player],
   );
+
+  // Native open/decode failures can arrive asynchronously after replace().
+  useEffect(() => {
+    const message = playerStatus.error;
+    if (!message) {
+      const hadError = lastPlayerErrorRef.current !== null;
+      lastPlayerErrorRef.current = null;
+      if (hadError && status === 'live') setError(null);
+      return;
+    }
+    if (lastPlayerErrorRef.current === message) return;
+    if (status !== 'live' || endedRef.current) return;
+    lastPlayerErrorRef.current = message;
+    const title = currentTrackRef.current?.title;
+    setError(
+      title
+        ? `Couldn't play "${title}" on this phone: ${message}`
+        : `Couldn't play audio on this phone: ${message}`,
+    );
+    if (playbackRef.current.playing) {
+      markCommand();
+      playbackRef.current.pause();
+      broadcast('pause');
+    }
+  }, [broadcast, markCommand, playerStatus.error, status]);
 
   /* --------------------------- lifecycle ---------------------------- */
 
@@ -227,6 +255,11 @@ export function useHostSession({
             };
           },
           getTrack: getHostedTrack,
+          getManifest: () =>
+            buildLibraryManifest(
+              sessionId,
+              libraryRef.current.map((stored) => toPublicTrack(stored)),
+            ),
           onSuggest: (_guestId, trackId) => {
             const stored = libraryRef.current.find((item) => item.id === trackId);
             if (!stored || stored.id === currentTrackRef.current?.id) return false;
@@ -257,6 +290,7 @@ export function useHostSession({
           player.replace({ uri: initial.uri });
           attachLockScreen(player, pub);
           void player.seekTo(0).catch(() => undefined);
+          setError(null);
         } catch (e) {
           setError(e instanceof Error ? e.message : 'Could not open the audio file');
         }
@@ -370,6 +404,7 @@ export function useHostSession({
       attachLockScreen(player, snapshot.track);
       void player.seekTo(0).catch(() => undefined);
       if (wasPlaying) player.play();
+      setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not open the next track');
     }

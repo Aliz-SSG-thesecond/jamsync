@@ -9,6 +9,7 @@ import {
   type ClientMessage,
   type Guest,
   type HostChangeReason,
+  type LibraryManifest,
   type PlaybackState,
   type ServerMessage,
   type SessionSummary,
@@ -39,6 +40,8 @@ export interface JamSyncServerOptions {
   getSummary: () => SessionSummary;
   getPlayback: () => HostPlaybackView;
   getTrack: (trackId: string) => HostedTrack | null;
+  /** Lightweight SHA-256 library manifest served at `GET /manifest`. */
+  getManifest?: () => LibraryManifest;
   /** Return true to accept a guest's suggestion. */
   onSuggest?: (guestId: string, trackId: string) => boolean;
   onGuestsChanged?: (guests: Guest[]) => void;
@@ -500,6 +503,16 @@ export class JamSyncServer {
         app: 'jamsync',
         v: PROTOCOL_VERSION,
       });
+      return;
+    }
+
+    if (pathname === '/manifest') {
+      const manifest = this.options.getManifest?.() ?? {
+        v: PROTOCOL_VERSION,
+        sessionId: summary.id,
+        tracks: [],
+      };
+      writeJson(socket, 200, manifest);
       return;
     }
 

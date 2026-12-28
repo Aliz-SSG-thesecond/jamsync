@@ -14,7 +14,10 @@ This repository is an npm-workspaces monorepo:
 ## What works
 
 - **Host mode** — embedded LAN HTTP + WebSocket server on the phone, mDNS/Bonjour advertisement, QR code and shareable `jamsync://` invite links, live guest list, optional queue, guest suggestions (only accepted if the host owns the same file).
-- **Guest mode** — automatic nearby discovery, QR scan, manual `host:port` entry, recent-room rejoin, resumable-style progress download, local playback, clock sync, live sync status.
+- **Guest mode** — automatic nearby discovery, QR scan, manual `host:port` entry, recent-room rejoin, real Range-resumable `.part` downloads, local playback, clock sync, live sync status and per-queue-track readiness.
+- **Library import** — multi-select audio picker on both platforms, recursive Android folder import via the Storage Access Framework (iOS uses multi-select; no folder picker), bounded 3-worker fingerprint/copy pipeline, duplicate detection by SHA-256 before copying, cancellation/retry, staging files and cleanup of picker cache copies.
+- **Prefetch policy** — configurable Off / Next song / Next 3 / Whole queue (default Next song), at most two background transfers, cancelled while the current track loads or when the queue/policy changes. Partial `.part` files survive cancellation.
+- **Manifest sync** — host `GET /manifest` exposes only content SHA-256 identity and transfer facts (no filenames or titles); guests compare against SQLite by SHA-256 and prioritize current/upcoming missing tracks.
 - **Sync** — host is always authoritative; guests estimate the host's clock from a burst of pings and correct drift with the rules below. Seeks are never performed in the final two seconds of a track.
 - **Local library** — files are imported into app storage, SHA-256 fingerprinted (the hash is the track id), stored in SQLite with editable title/artist, and never uploaded anywhere except directly to guests in a session.
 - **Ephemeral sessions** — ending or leaving the host screen broadcasts `session_end`, so every guest stops with a clear "The host left the session" message. Display names only; no accounts.
@@ -61,7 +64,7 @@ The host is authoritative. Guests never send transport commands back.
 
 Client → host: `hello`, `ping`, `resync`, `suggest`, `leave`.
 Host → client: `welcome`, `pong`, `state`, `queue`, `guests`, `suggest_ack`, `session_end`, `error`.
-HTTP: `GET /health`, `GET /session`, `GET /track/:id` (supports `Range`), `GET /` (tiny info page).
+HTTP: `GET /health`, `GET /session`, `GET /manifest`, `GET /track/:id` (supports `Range`), `GET /` (tiny info page).
 
 Join payloads (QR / links) are validated by `parseJoinPayload`, which accepts JSON `{ v: 1, host, port, sessionId, name?, token? }`, `jamsync://host:port?session=...&token=...&name=...` and `http://host:port/?session=...`. The `GET /session` response is validated against `sessionDescriptorSchema` on the guest before it is trusted.
 
@@ -175,6 +178,13 @@ Pushing a `v*` or `jamsync-v*` tag runs `.github/workflows/release.yml`, which b
 3. On phone B: **Join a friend**. The room should appear from mDNS within a second or two. Otherwise tap the QR icon on phone B and scan phone A's QR code (top-right of the Live session screen), or enter the shown `ip:port` manually.
 4. Phone B downloads the file, aligns its clock, then follows phone A. Press play on phone A; both speakers should be in step. Pause, seek and queue changes propagate instantly.
 
+## Downloading, prefetching and manifests
+
+- **Import path.** Each picked file is hashed first in 1 MiB streaming chunks (SHA-256 stays the track identity). Duplicates return without copying. New files copy to a `.importing` staging file, verify byte count, then atomically move into `jamsync/tracks/<sha256>.<ext>`. Imports insert with `durationMs = 0` immediately; duration probing runs later on a serialized background queue and updates SQLite/UI. A per-digest lock prevents two concurrent imports of the same file from racing.
+- **Resume path.** Downloads stream with `expo/fetch` into `jamsync/tracks/<sha256>.<ext>.part` using appending `expo-file-system` file handles. An interrupted transfer keeps its partial bytes; the next attempt sends `Range: bytes=<size>-`. HTTP 200 resets safely, HTTP 206 validates `Content-Range`, HTTP 416 restarts from zero, transient statuses/network errors retry with bounded backoff, aborts keep `.part`. Only after a completed transfer passes byte-size and SHA-256 verification is the `.part` promoted to the final path and inserted into SQLite. SQLite rows are the fast persistent cache check; an orphaned final file is re-verified before reuse.
+- **Prefetch scheduling.** The guest uses `planLibraryTransfer` with the saved policy. It confirms local files by SHA-256, checks the host manifest (or falls back to queue metadata for older hosts), skips current-track downloads (those get exclusive priority), and runs missing queue window tracks with at most two workers. Queue changes, policy changes and manifest refreshes cancel stale workers; their `.part` files remain for resume.
+- **Experimental hybrid HTTP streaming — investigated, postponed.** The current architecture downloads a complete verified local copy before playback, then syncs a native local player. Hybrid streaming (play while downloading over Range requests) was evaluated and intentionally not implemented: it would require reliable mid-stream seeks/restarts in the native player, careful interaction with host seeks/reconnects/queue changes, and on-device validation that cannot be performed in this environment. The existing full-file path preserves reliable clock alignment and corruption detection; the new resumable downloader reduces repeat cost. Revisit only with device measurements showing a meaningful time-to-first-audio gain that does not risk sync reliability.
+
 ## Networking notes
 
 - **Same Wi-Fi, no client isolation.** Many guest networks and some routers block device-to-device traffic; if nearby discovery never shows the host, the QR code or manual address still works as long as direct LAN packets are allowed.
@@ -216,8 +226,10 @@ See [`packages/core/README.md`](packages/core/README.md) for API details.
 
 ## Verification status
 
-- `@jamsync/core`: 58 Vitest tests pass (including the 5-guest latency/jitter simulation — p95 drift 35ms with 0 steady-state seeks); strict typecheck and build pass; `dist/` smoke-tested with both `require()` and ESM `import`.
-- `@jamsync/mobile`: 15 Vitest tests pass (server request parsing and WebSocket decoding, including Hermes-style `Buffer#subarray` behavior); strict TypeScript passes; `expo lint` passes with 0 errors and 0 warnings; JS export bundles successfully. Android release builds are automated in `.github/workflows/release.yml`; native iOS builds and on-device runtime behavior (TCP sockets, mDNS, audio-session interaction) still need to be verified on physical devices.
+- `@jamsync/core`: 61 Vitest tests pass (protocol, clock/sync simulation, host playback, library manifest build/compare); strict typecheck and build pass.
+- `@jamsync/mobile`: 55 Vitest tests pass (server request parsing, `/manifest`, WebSocket decoding, import batch concurrency/cancel/retry, folder walker, resumable Range downloader against local HTTP servers, prefetch/manifest planning); strict TypeScript passes; `expo lint` passes with 0 errors and 0 warnings; JS export bundles successfully.
+- **Benchmarks:** `npm run benchmark` runs the Node/Linux harness against real temp files and a local Range HTTP server (2 MiB synthetic tracks; 3-5 repetitions; medians). It exercises production pure modules and mirrors the hash/copy import strategy; it does **not** measure expo native modules, SQLite, audio decode, UI frames, Wi-Fi/hotspot throughput or physical devices.
+- **Not verified here:** physical Android/iOS devices (native `expo/fetch` streaming, `File`/`FileHandle` append/truncate behavior, SAF folder picker permissions, SQLite migrations on device, mDNS/hotspot networking, audio-session sync). Those require an on-device run before release.
 
 ## More docs
 

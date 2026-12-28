@@ -9,7 +9,8 @@
     "ios": "expo run:ios",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "lint": "expo lint"
+    "lint": "expo lint",
+    "benchmark": "node --no-warnings bench/run.mjs"
   },
   "dependencies": {
     "@expo-google-fonts/dm-mono": "^0.4.2",

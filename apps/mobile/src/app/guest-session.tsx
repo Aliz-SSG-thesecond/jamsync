@@ -95,7 +95,7 @@ function GuestSessionView({
   addresses?: string[];
 }) {
   const router = useRouter();
-  const { tracks } = useApp();
+  const { tracks, prefetchPolicy } = useApp();
   const engine = useGuestSession({
     host,
     port,
@@ -103,6 +103,7 @@ function GuestSessionView({
     token,
     hostName,
     hosts: addresses,
+    prefetchPolicy,
   });
   const [suggestOpen, setSuggestOpen] = useState(false);
   const [showErrorDetails, setShowErrorDetails] = useState(false);
@@ -445,21 +446,55 @@ function GuestSessionView({
             </View>
           ) : (
             <View style={styles.queueList}>
-              {queue.map((item, index) => (
-                <View key={item.id} style={styles.queueRow}>
-                  <Text style={styles.queueIndex}>{String(index + 1).padStart(2, '0')}</Text>
-                  <ArtworkTile color={item.artworkColor} size={44} />
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.queueTitle} numberOfLines={1}>
-                      {item.title}
-                    </Text>
-                    <Text style={styles.queueArtist} numberOfLines={1}>
-                      {item.artist || 'Unknown artist'}
-                      {item.durationMs > 0 ? ` · ${formatTimeLong(item.durationMs)}` : ''}
-                    </Text>
+              {queue.map((item, index) => {
+                const readiness = engine.queueReadiness[item.id];
+                return (
+                  <View key={item.id} style={styles.queueRow}>
+                    <Text style={styles.queueIndex}>{String(index + 1).padStart(2, '0')}</Text>
+                    <ArtworkTile color={item.artworkColor} size={44} />
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.queueTitle} numberOfLines={1}>
+                        {item.title}
+                      </Text>
+                      <Text style={styles.queueArtist} numberOfLines={1}>
+                        {item.artist || 'Unknown artist'}
+                        {item.durationMs > 0 ? ` · ${formatTimeLong(item.durationMs)}` : ''}
+                      </Text>
+                    </View>
+                    {item.id !== track?.id && readiness ? (
+                      <Pill
+                        label={
+                          readiness.state === 'ready'
+                            ? 'Ready'
+                            : readiness.state === 'downloading'
+                              ? `${Math.round(readiness.progress * 100)}%`
+                              : readiness.state === 'error'
+                                ? 'Failed'
+                                : 'Queued'
+                        }
+                        tone={
+                          readiness.state === 'ready'
+                            ? 'lime'
+                            : readiness.state === 'error'
+                              ? 'coral'
+                              : readiness.state === 'downloading'
+                                ? 'blue'
+                                : 'neutral'
+                        }
+                        icon={
+                          readiness.state === 'ready'
+                            ? 'checkmark-circle-outline'
+                            : readiness.state === 'downloading'
+                              ? 'arrow-down-circle-outline'
+                              : readiness.state === 'error'
+                                ? 'alert-circle-outline'
+                                : 'time-outline'
+                        }
+                      />
+                    ) : null}
                   </View>
-                </View>
-              ))}
+                );
+              })}
             </View>
           )}
         </View>

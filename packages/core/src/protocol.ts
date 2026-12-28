@@ -61,6 +61,7 @@ export const sessionDescriptorSchema = sessionSummarySchema.extend({
 
 export type SessionDescriptor = z.infer<typeof sessionDescriptorSchema>;
 
+
 export const guestSchema = z.object({
   id: z.string().min(1),
   displayName: z.string().min(1).max(80),
@@ -96,6 +97,32 @@ export type HostChangeReason = z.infer<typeof hostChangeReasonSchema>;
 const envelope = {
   v: protocolVersionSchema,
 };
+
+/**
+ * Lightweight host library manifest (`GET /manifest`). Only identity and
+ * transfer facts live here — guests compare SHA-256 digests against their own
+ * SQLite library before deciding what to fetch. Filenames are deliberately
+ * absent: they are never used to match tracks.
+ */
+export const manifestTrackSchema = z.object({
+  id: z.string().min(1).max(128),
+  sha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/i, 'Expected a SHA-256 hex digest'),
+  sizeBytes: z.number().int().nonnegative(),
+  mimeType: z.string().min(1).max(120),
+  durationMs: z.number().int().nonnegative(),
+});
+
+export type ManifestTrack = z.infer<typeof manifestTrackSchema>;
+
+export const libraryManifestSchema = z.object({
+  ...envelope,
+  sessionId: z.string().min(1),
+  tracks: z.array(manifestTrackSchema),
+});
+
+export type LibraryManifest = z.infer<typeof libraryManifestSchema>;
 
 /* -------------------------------------------------------------------------- */
 /* Client -> host                                                             */

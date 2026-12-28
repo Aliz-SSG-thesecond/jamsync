@@ -1,5 +1,13 @@
 import React, { useState } from 'react';
-import { Alert, ScrollView, StyleSheet, Text, View, type ScrollViewInstance } from 'react-native';
+import {
+  Alert,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+  type ScrollViewInstance,
+} from 'react-native';
 import Constants from 'expo-constants';
 import { useRouter } from 'expo-router';
 
@@ -9,12 +17,21 @@ import { Screen } from '@/components/Screen';
 import { TopBar } from '@/components/TopBar';
 import { useKeyboardScroll } from '@/components/useKeyboardScroll';
 import { Card, Row, TextField } from '@/components/ui';
+import { PREFETCH_POLICY_OPTIONS } from '@/lib/manifestSync';
 import { useApp } from '@/state/AppProvider';
 import { colors, fonts, space, type } from '@/theme';
 
 export default function SettingsScreen() {
   const router = useRouter();
-  const { displayName, setDisplayName, tracks, recent, clearRecent } = useApp();
+  const {
+    displayName,
+    setDisplayName,
+    tracks,
+    recent,
+    clearRecent,
+    prefetchPolicy,
+    setPrefetchPolicy,
+  } = useApp();
   const [draftName, setDraftName] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const name = draftName ?? displayName;
@@ -69,6 +86,40 @@ export default function SettingsScreen() {
             disabled={!name.trim() || name.trim() === displayName}
             fullWidth
           />
+        </View>
+
+        <View style={{ gap: space.sm }}>
+          <Text style={type.label}>Queue downloads</Text>
+          <Card tone="surface" padded={false} style={{ overflow: 'hidden' }}>
+            {PREFETCH_POLICY_OPTIONS.map((option, index) => {
+              const selected = prefetchPolicy === option.value;
+              return (
+                <Pressable
+                  key={option.value}
+                  onPress={() => void setPrefetchPolicy(option.value)}
+                  style={[
+                    styles.policyRow,
+                    index > 0 && { borderTopWidth: 1, borderTopColor: colors.border },
+                  ]}
+                  accessibilityRole="radio"
+                  accessibilityState={{ selected }}
+                  accessibilityLabel={`${option.label}: ${option.description}`}
+                >
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.policyLabel}>{option.label}</Text>
+                    <Text style={styles.policyHint}>{option.description}</Text>
+                  </View>
+                  <View style={[styles.radio, selected && styles.radioSelected]}>
+                    {selected ? <View style={styles.radioDot} /> : null}
+                  </View>
+                </Pressable>
+              );
+            })}
+          </Card>
+          <Text style={styles.policyNote}>
+            Background downloads use at most two connections and pause while the current track is
+            loading. Partial downloads resume where they stopped.
+          </Text>
         </View>
 
         <Card tone="surface" style={{ gap: 2 }}>
@@ -189,5 +240,48 @@ const styles = StyleSheet.create({
     color: colors.faint,
     textAlign: 'center',
     paddingHorizontal: space.md,
+  },
+  policyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.md,
+    paddingHorizontal: space.lg,
+    paddingVertical: 12,
+  },
+  policyLabel: {
+    fontFamily: fonts.bold,
+    fontSize: 14,
+    color: colors.text,
+  },
+  policyHint: {
+    fontFamily: fonts.medium,
+    fontSize: 12,
+    color: colors.muted,
+    marginTop: 2,
+  },
+  radio: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 1.5,
+    borderColor: colors.borderStrong,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  radioSelected: {
+    borderColor: colors.lime,
+  },
+  radioDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    backgroundColor: colors.lime,
+  },
+  policyNote: {
+    fontFamily: fonts.medium,
+    fontSize: 12,
+    lineHeight: 18,
+    color: colors.faint,
+    paddingHorizontal: 4,
   },
 });

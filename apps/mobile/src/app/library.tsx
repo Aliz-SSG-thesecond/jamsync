@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -9,7 +9,6 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import * as DocumentPicker from 'expo-document-picker';
 import { useRouter, type Href } from 'expo-router';
 
 import { formatBytes, formatTimeLong } from '@jamsync/core';
@@ -19,16 +18,22 @@ import { Button, IconButton } from '@/components/Button';
 import { Screen } from '@/components/Screen';
 import { TopBar } from '@/components/TopBar';
 import { useKeyboardScroll } from '@/components/useKeyboardScroll';
-import { EmptyState, Pill, TextField } from '@/components/ui';
+import { EmptyState, Pill, ProgressBar, TextField } from '@/components/ui';
 import type { StoredTrack } from '@/lib/db';
+import type { ImportProgressSnapshot, ImportSource } from '@/lib/importQueue';
+import { pickAudioFiles, pickAudioFolder, supportsFolderImport } from '@/lib/picker';
 import { useApp } from '@/state/AppProvider';
 import { colors, fonts, space, type } from '@/theme';
 
 export default function LibraryScreen() {
   const router = useRouter();
-  const { tracks, importAudio, ready } = useApp();
+  const { tracks, importFiles, ready } = useApp();
   const [query, setQuery] = useState('');
   const [importing, setImporting] = useState(false);
+  const [progress, setProgress] = useState<ImportProgressSnapshot | null>(null);
+  const [summary, setSummary] = useState<string | null>(null);
+  const [retryItems, setRetryItems] = useState<ImportSource[]>([]);
+  const abortRef = useRef<AbortController | null>(null);
   const { scrollRef, onScroll } = useKeyboardScroll<FlatList<StoredTrack>>();
 
   const filtered = useMemo(() => {
@@ -46,27 +51,45 @@ export default function LibraryScreen() {
     [tracks],
   );
 
-  const pickFiles = async () => {
-    if (importing) return;
+  const runSources = async (sources: ImportSource[]) => {
+    if (importing || sources.length === 0) return;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setImporting(true);
+    setSummary(null);
+    setRetryItems([]);
+    setProgress({
+      total: sources.length,
+      finished: 0,
+      imported: 0,
+      duplicates: 0,
+      failed: 0,
+      active: [],
+    });
     try {
-      const result = await DocumentPicker.getDocumentAsync({
-        type: 'audio/*',
-        multiple: true,
-        copyToCacheDirectory: true,
+      const result = await importFiles(sources, {
+        concurrency: 3,
+        signal: controller.signal,
+        onProgress: setProgress,
       });
-      if (result.canceled || result.assets.length === 0) return;
-      setImporting(true);
-      let imported = 0;
-      for (const asset of result.assets) {
-        try {
-          await importAudio(asset.uri, asset.name);
-          imported += 1;
-        } catch (error) {
-          console.warn('Import failed', error);
-        }
+      const parts: string[] = [];
+      if (result.imported.length > 0) {
+        parts.push(`${result.imported.length} imported`);
       }
-      if (imported === 0) {
-        Alert.alert('Could not import', 'JamSync could not read that audio file.');
+      if (result.duplicates.length > 0) {
+        parts.push(`${result.duplicates.length} already in library`);
+      }
+      if (result.failures.length > 0) {
+        parts.push(`${result.failures.length} failed`);
+      }
+      if (result.cancelled) parts.push('cancelled');
+      setSummary(parts.length > 0 ? parts.join(' · ') : 'Nothing was imported.');
+      setRetryItems(result.failures.map((failure) => failure.item));
+      if (result.imported.length === 0 && result.duplicates.length === 0 && result.failures.length > 0) {
+        Alert.alert(
+          'Could not import',
+          result.failures[0]?.message ?? 'JamSync could not read that audio file.',
+        );
       }
     } catch (error) {
       Alert.alert(
@@ -74,7 +97,45 @@ export default function LibraryScreen() {
         error instanceof Error ? error.message : 'Something went wrong while importing.',
       );
     } finally {
+      if (abortRef.current === controller) abortRef.current = null;
       setImporting(false);
+      setProgress(null);
+    }
+  };
+
+  const pickFiles = async () => {
+    if (importing) return;
+    try {
+      const picked = await pickAudioFiles();
+      if (!picked) return;
+      if (picked.sources.length === 0) {
+        Alert.alert('No audio selected', 'Those files are not a supported audio format.');
+        return;
+      }
+      await runSources(picked.sources);
+    } catch (error) {
+      Alert.alert(
+        'Import failed',
+        error instanceof Error ? error.message : 'Something went wrong while importing.',
+      );
+    }
+  };
+
+  const pickFolder = async () => {
+    if (importing || !supportsFolderImport()) return;
+    try {
+      const picked = await pickAudioFolder();
+      if (!picked) return;
+      if (picked.sources.length === 0) {
+        Alert.alert('No audio found', 'That folder did not contain supported audio files.');
+        return;
+      }
+      await runSources(picked.sources);
+    } catch (error) {
+      Alert.alert(
+        'Folder import failed',
+        error instanceof Error ? error.message : 'Could not read that folder.',
+      );
     }
   };
 
@@ -109,12 +170,23 @@ export default function LibraryScreen() {
             title="Bring your own music"
             body="Import MP3, M4A, WAV, FLAC or OGG files from this phone. They stay on-device and are shared only with guests in your session."
             action={
-              <Button
-                label={importing ? 'Importing…' : 'Import audio'}
-                icon="cloud-upload-outline"
-                loading={importing}
-                onPress={() => void pickFiles()}
-              />
+              <View style={{ gap: space.sm, alignSelf: 'stretch' }}>
+                <Button
+                  label={importing ? 'Importing…' : 'Import audio'}
+                  icon="cloud-upload-outline"
+                  loading={importing}
+                  onPress={() => void pickFiles()}
+                />
+                {supportsFolderImport() ? (
+                  <Button
+                    label="Import a folder"
+                    variant="secondary"
+                    icon="folder-open-outline"
+                    onPress={() => void pickFolder()}
+                    fullWidth
+                  />
+                ) : null}
+              </View>
             }
           />
         </View>
@@ -206,21 +278,79 @@ export default function LibraryScreen() {
           ListFooterComponent={
             <View style={styles.footer}>
               {importing ? (
-                <View style={styles.importingRow}>
-                  <ActivityIndicator size="small" color={colors.lime} />
-                  <Text style={styles.importingText}>Importing and fingerprinting…</Text>
+                <View style={styles.importProgress}>
+                  <View style={styles.importingRow}>
+                    <ActivityIndicator size="small" color={colors.lime} />
+                    <Text style={styles.importingText} numberOfLines={1}>
+                      {progress?.active[0]
+                        ? `${progress.active[0].phase === 'hashing' ? 'Fingerprinting' : progress.active[0].phase === 'copying' ? 'Copying' : 'Saving'} ${progress.active[0].name}`
+                        : 'Importing…'}
+                    </Text>
+                  </View>
+                  <ProgressBar
+                    progress={
+                      progress && progress.total > 0
+                        ? Math.min(
+                            1,
+                            (progress.finished +
+                              progress.active.reduce(
+                                (sum, item) => sum + (item.phase === 'saving' ? 1 : item.ratio),
+                                0,
+                              )) /
+                              progress.total,
+                          )
+                        : 0
+                    }
+                    height={6}
+                  />
+                  {progress ? (
+                    <Text style={styles.importCounts}>
+                      {progress.finished} of {progress.total} · {progress.imported} imported
+                      {progress.duplicates > 0 ? ` · ${progress.duplicates} duplicates` : ''}
+                      {progress.failed > 0 ? ` · ${progress.failed} failed` : ''}
+                    </Text>
+                  ) : null}
+                  <Button
+                    label="Cancel import"
+                    variant="secondary"
+                    icon="close-circle-outline"
+                    onPress={() => abortRef.current?.abort()}
+                    fullWidth
+                  />
                 </View>
               ) : (
-                <Button
-                  label="Import more audio"
-                  variant="secondary"
-                  icon="add"
-                  onPress={() => void pickFiles()}
-                  fullWidth
-                />
+                <View style={{ gap: space.sm }}>
+                  {summary ? <Text style={styles.summaryText}>{summary}</Text> : null}
+                  {retryItems.length > 0 ? (
+                    <Button
+                      label={`Retry ${retryItems.length} failed`}
+                      variant="secondary"
+                      icon="refresh-outline"
+                      onPress={() => void runSources(retryItems)}
+                      fullWidth
+                    />
+                  ) : null}
+                  <Button
+                    label="Import more audio"
+                    variant="secondary"
+                    icon="add"
+                    onPress={() => void pickFiles()}
+                    fullWidth
+                  />
+                  {supportsFolderImport() ? (
+                    <Button
+                      label="Import a folder"
+                      variant="secondary"
+                      icon="folder-open-outline"
+                      onPress={() => void pickFolder()}
+                      fullWidth
+                    />
+                  ) : null}
+                </View>
               )}
               <Text style={styles.footerHint}>
-                Tap a track to host it. Long-press or use ••• to edit.
+                Multi-select supported. Duplicates are detected by audio fingerprint. Tap a track to
+                host it. Long-press or use ••• to edit.
               </Text>
             </View>
           }
@@ -328,6 +458,22 @@ const styles = StyleSheet.create({
     fontFamily: fonts.semibold,
     fontSize: 13,
     color: colors.muted,
+    flex: 1,
+  },
+  importProgress: {
+    gap: space.sm,
+  },
+  importCounts: {
+    fontFamily: fonts.mono,
+    fontSize: 11,
+    color: colors.faint,
+    textAlign: 'center',
+  },
+  summaryText: {
+    fontFamily: fonts.semibold,
+    fontSize: 12,
+    color: colors.lime,
+    textAlign: 'center',
   },
   footerHint: {
     fontFamily: fonts.medium,

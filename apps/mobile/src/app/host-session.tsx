@@ -218,6 +218,16 @@ function HostSessionView({ track, displayName }: { track: StoredTrack; displayNa
           </Text>
         </View>
 
+        {engine.error ? (
+          <View style={styles.playbackErrorNotice}>
+            <Ionicons name="warning-outline" size={20} color={colors.danger} />
+            <View style={{ flex: 1 }}>
+              <Text style={styles.playbackErrorTitle}>Playback problem</Text>
+              <Text style={styles.playbackErrorBody}>{engine.error}</Text>
+            </View>
+          </View>
+        ) : null}
+
         {!engine.ip ? (
           <View style={styles.noIpNotice}>
             <Ionicons name="cloud-offline-outline" size={20} color={colors.amber} />
@@ -720,6 +730,28 @@ const styles = StyleSheet.create({
     color: colors.text,
   },
   noIpBody: {
+    fontFamily: fonts.medium,
+    fontSize: 12,
+    lineHeight: 17,
+    color: colors.muted,
+    marginTop: 2,
+  },
+  playbackErrorNotice: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.md,
+    backgroundColor: colors.dangerSoft,
+    borderWidth: 1,
+    borderColor: 'rgba(255,100,100,0.3)',
+    borderRadius: radius.md,
+    padding: 12,
+  },
+  playbackErrorTitle: {
+    fontFamily: fonts.bold,
+    fontSize: 14,
+    color: colors.text,
+  },
+  playbackErrorBody: {
     fontFamily: fonts.medium,
     fontSize: 12,
     lineHeight: 17,
