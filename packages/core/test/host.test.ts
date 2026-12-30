@@ -56,6 +56,23 @@ describe('HostPlayback', () => {
     expect(snapshot.queue).toHaveLength(0);
   });
 
+  it('loads an ordered initial queue and preserves it across playback state', () => {
+    const second: Track = { ...track, id: 'b'.repeat(64), title: 'Second' };
+    const third: Track = { ...track, id: 'c'.repeat(64), title: 'Third' };
+    const playback = new HostPlayback(() => 0);
+    playback.load(track, { autoplay: false, queue: [third, second] });
+    expect(playback.currentTrack?.id).toBe(track.id);
+    expect(playback.currentQueue.map((item) => item.id)).toEqual([third.id, second.id]);
+    expect(playback.snapshot().queue.map((item) => item.id)).toEqual([third.id, second.id]);
+    playback.play();
+    const firstNext = playback.next();
+    expect(firstNext.track?.id).toBe(third.id);
+    expect(firstNext.queue.map((item) => item.id)).toEqual([second.id]);
+    const lastNext = playback.next();
+    expect(lastNext.track?.id).toBe(second.id);
+    expect(lastNext.queue).toHaveLength(0);
+  });
+
   it('does not duplicate a track in the queue', () => {
     const playback = new HostPlayback(() => 0);
     playback.load(track);

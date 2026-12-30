@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -26,15 +26,24 @@ import { TopBar } from '@/components/TopBar';
 import { Avatar, Pill, SectionTitle } from '@/components/ui';
 import { Waveform } from '@/components/Waveform';
 import type { StoredTrack } from '@/lib/db';
+import { resolveInitialQueueTrackIds, tracksForIds } from '@/lib/sessionSetup';
 import { useHostSession, type HostSessionEngine } from '@/state/useHostSession';
 import { useApp } from '@/state/AppProvider';
 import { colors, fonts, radius, shadow, space, type } from '@/theme';
 
 export default function HostSessionScreen() {
-  const params = useLocalSearchParams<{ trackId?: string }>();
+  const params = useLocalSearchParams<{ trackId?: string; trackIds?: string }>();
   const { tracks, displayName, ready } = useApp();
   const router = useRouter();
-  const track = tracks.find((item) => item.id === params.trackId) ?? null;
+  const initialQueue = useMemo(() => {
+    const ids = resolveInitialQueueTrackIds(
+      params.trackIds,
+      params.trackId,
+      tracks.map((item) => item.id),
+    );
+    return tracksForIds(tracks, ids);
+  }, [params.trackId, params.trackIds, tracks]);
+  const track = initialQueue[0] ?? null;
 
   if (!ready) {
     return (
@@ -61,14 +70,29 @@ export default function HostSessionScreen() {
     );
   }
 
-  return <HostSessionView track={track} displayName={displayName} />;
+  return (
+    <HostSessionView
+      track={track}
+      initialQueue={initialQueue}
+      displayName={displayName}
+    />
+  );
 }
 
-function HostSessionView({ track, displayName }: { track: StoredTrack; displayName: string }) {
+function HostSessionView({
+  track,
+  initialQueue,
+  displayName,
+}: {
+  track: StoredTrack;
+  initialQueue: StoredTrack[];
+  displayName: string;
+}) {
   const router = useRouter();
   const { tracks } = useApp();
   const engine = useHostSession({
     initialTrack: track,
+    initialQueue,
     hostName: displayName || 'Host',
     library: tracks,
   });

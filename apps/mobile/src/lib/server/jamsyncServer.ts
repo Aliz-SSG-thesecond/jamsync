@@ -66,12 +66,38 @@ interface TrackChunkReader {
   close(): void;
 }
 
+// Load each Expo filesystem module once and share the in-flight import across
+// simultaneous guest streams. The imports stay lazy so pure protocol/server
+// tests do not need native Expo modules installed.
+let expoFileSystemPromise: Promise<typeof import('expo-file-system')> | null = null;
+let legacyFileSystemPromise: Promise<typeof import('expo-file-system/legacy')> | null = null;
+
+async function loadExpoFileSystem(): Promise<typeof import('expo-file-system')> {
+  if (!expoFileSystemPromise) {
+    expoFileSystemPromise = import('expo-file-system').catch((error: unknown) => {
+      expoFileSystemPromise = null;
+      throw error;
+    });
+  }
+  return expoFileSystemPromise;
+}
+
+async function loadLegacyFileSystem(): Promise<typeof import('expo-file-system/legacy')> {
+  if (!legacyFileSystemPromise) {
+    legacyFileSystemPromise = import('expo-file-system/legacy').catch((error: unknown) => {
+      legacyFileSystemPromise = null;
+      throw error;
+    });
+  }
+  return legacyFileSystemPromise;
+}
+
 async function openNativeTrackReader(uri: string, offset: number): Promise<TrackChunkReader | null> {
   if (Platform.OS === 'web') return null;
   try {
     // Imported lazily so the pure protocol helpers remain loadable in tests
     // that do not install native Expo modules.
-    const { File, FileMode } = await import('expo-file-system');
+    const { File, FileMode } = await loadExpoFileSystem();
     const handle = new File(uri).open(FileMode.ReadOnly);
     if (typeof handle.readBytes !== 'function') {
       handle.close();
@@ -1032,7 +1058,7 @@ export async function readFileChunk(
     return buffer.toString('base64');
   }
   // Imported lazily so the pure protocol helpers remain loadable in tests.
-  const FileSystem = await import('expo-file-system/legacy');
+  const FileSystem = await loadLegacyFileSystem();
   return FileSystem.readAsStringAsync(uri, {
     encoding: FileSystem.EncodingType.Base64,
     position,

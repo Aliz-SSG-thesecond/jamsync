@@ -1,17 +1,31 @@
+import { createHash } from 'node:crypto';
+
 import type { DownloadFetch } from '../../src/lib/resumableDownload';
 
 /**
  * In-memory stand-in for the expo-file-system File/FileHandle and legacy APIs.
  * Tests use it to assert sequential native IO, fallback behavior, byte counts,
  * handle cleanup and atomic staging without a device.
+ *
+ * It also provides a fake `JamSyncFiles` Expo module (`copyAndHashAsync`,
+ * `cancelAsync`, throttled `importProgress` events) backed by the same
+ * in-memory store so the real native-import contract can be exercised in Node.
  */
 
 export interface FakeFsCounters {
   nativeOpenCalls: number;
   nativeReadCalls: number;
   nativeReadBytes: number;
+  nativeDigestCalls: number;
+  nativeDigestBytes: number;
   nativeWriteCalls: number;
   nativeWriteBytes: number;
+  nativeImportCalls: number;
+  nativeImportReadCalls: number;
+  nativeImportWriteCalls: number;
+  nativeImportBytes: number;
+  nativeImportCancelCalls: number;
+  nativeImportProgressEvents: number;
   legacyReadCalls: number;
   legacyReadBytes: number;
   legacyCopyCalls: number;
@@ -23,6 +37,13 @@ export interface FakeFsConfig {
   /** Mimic an Android content provider whose native channel reports size 0. */
   contentHandleEmpty: boolean;
   failNativeOpen: boolean;
+  /** When false, File objects do not expose digest() at all. */
+  nativeDigestAvailable: boolean;
+  /** Make digest() reject to exercise fallback hashing. */
+  failNativeDigest: boolean;
+  /** Override the returned digest for mismatch/fallback tests. */
+  nativeDigestOverride: string | null;
+  onNativeDigest: ((uri: string, algorithm: string) => void) | null;
   failNativeWrite: boolean;
   /** One-shot partial write: store this many bytes of the next write, then throw. */
   failNativeWriteAfterBytes: number | null;
@@ -34,6 +55,25 @@ export interface FakeFsConfig {
   onNativeMove: ((from: string, to: string) => void | Promise<void>) | null;
   onLegacyMove: ((from: string, to: string) => void | Promise<void>) | null;
   fetchImpl: DownloadFetch | null;
+  /** When false, `requireOptionalNativeModule('JamSyncFiles')` returns null. */
+  nativeImportModuleAvailable: boolean;
+  /** Simulate a provider that cannot expose a total size. */
+  nativeImportUnknownSize: boolean;
+  /** Fail native source reads once this many bytes have been copied. */
+  nativeImportReadError: Error | null;
+  nativeImportReadErrorAfterBytes: number;
+  /** Fail native destination writes partway through, after this many bytes. */
+  nativeImportWriteError: Error | null;
+  nativeImportWriteErrorAfterBytes: number;
+  onNativeImportChunk:
+    | ((event: {
+        sourceUri: string;
+        destinationUri: string;
+        operationId: string;
+        offset: number;
+        bytes: number;
+      }) => void)
+    | null;
 }
 
 interface FakeHandleContext {
@@ -55,6 +95,10 @@ class FakeFileSystemStore {
   readonly directories = new Set<string>(['file:///doc/', 'file:///doc/jamsync/tracks/']);
   readonly counters: FakeFsCounters = this.freshCounters();
   readonly config: FakeFsConfig = this.freshConfig();
+  readonly importProgressListeners = new Set<
+    (event: { operationId: string; bytesCopied: number; totalBytes: number }) => void
+  >();
+  readonly importCancellationFlags = new Map<string, boolean>();
   openHandles = 0;
 
   freshCounters(): FakeFsCounters {
@@ -62,8 +106,16 @@ class FakeFileSystemStore {
       nativeOpenCalls: 0,
       nativeReadCalls: 0,
       nativeReadBytes: 0,
+      nativeDigestCalls: 0,
+      nativeDigestBytes: 0,
       nativeWriteCalls: 0,
       nativeWriteBytes: 0,
+      nativeImportCalls: 0,
+      nativeImportReadCalls: 0,
+      nativeImportWriteCalls: 0,
+      nativeImportBytes: 0,
+      nativeImportCancelCalls: 0,
+      nativeImportProgressEvents: 0,
       legacyReadCalls: 0,
       legacyReadBytes: 0,
       legacyCopyCalls: 0,
@@ -76,6 +128,10 @@ class FakeFileSystemStore {
     return {
       contentHandleEmpty: false,
       failNativeOpen: false,
+      nativeDigestAvailable: true,
+      failNativeDigest: false,
+      nativeDigestOverride: null,
+      onNativeDigest: null,
       failNativeWrite: false,
       failNativeWriteAfterBytes: null,
       failNativeMove: false,
@@ -86,6 +142,13 @@ class FakeFileSystemStore {
       onNativeMove: null,
       onLegacyMove: null,
       fetchImpl: null,
+      nativeImportModuleAvailable: true,
+      nativeImportUnknownSize: false,
+      nativeImportReadError: null,
+      nativeImportReadErrorAfterBytes: 0,
+      nativeImportWriteError: null,
+      nativeImportWriteErrorAfterBytes: 0,
+      onNativeImportChunk: null,
     };
   }
 
@@ -96,6 +159,8 @@ class FakeFileSystemStore {
     this.directories.add('file:///doc/jamsync/tracks/');
     Object.assign(this.counters, this.freshCounters());
     Object.assign(this.config, this.freshConfig());
+    this.importProgressListeners.clear();
+    this.importCancellationFlags.clear();
     this.openHandles = 0;
   }
 
@@ -219,6 +284,7 @@ class FakeHandle {
 
 class FakeFile {
   readonly uri: string;
+  readonly digest?: (algorithm: string) => Promise<string>;
 
   constructor(...parts: (string | { uri?: string })[]) {
     const normalized = parts.map((part) => {
@@ -226,6 +292,21 @@ class FakeFile {
       return part && typeof part.uri === 'string' ? part.uri : '';
     });
     this.uri = normalized.length === 1 ? normalized[0] ?? '' : normalized.join('/').replace(/\/+/g, '/');
+    if (store.config.nativeDigestAvailable) {
+      this.digest = async (algorithm: string) => {
+        store.counters.nativeDigestCalls += 1;
+        store.config.onNativeDigest?.(this.uri, algorithm);
+        if (algorithm !== 'SHA-256') throw new Error(`Unsupported digest: ${algorithm}`);
+        if (store.config.failNativeDigest) throw new Error('Native digest failed');
+        const data = store.files.get(this.uri);
+        if (!data) throw new Error('ENOENT');
+        store.counters.nativeDigestBytes += data.byteLength;
+        if (store.config.nativeDigestOverride !== null) {
+          return store.config.nativeDigestOverride;
+        }
+        return createHash('sha256').update(data).digest('hex');
+      };
+    }
   }
 
   get exists(): boolean {
@@ -281,6 +362,180 @@ class FakeFile {
 
 const store = new FakeFileSystemStore();
 
+const NATIVE_IMPORT_CHUNK_BYTES = 256 * 1024;
+
+function nativeImportError(code: string, message: string): Error {
+  const error = new Error(message) as Error & { code: string };
+  error.code = code;
+  return error;
+}
+
+function appendDestinationBytes(uri: string, chunk: Uint8Array): void {
+  const existing = store.files.get(uri) ?? new Uint8Array(0);
+  const next = new Uint8Array(existing.byteLength + chunk.byteLength);
+  next.set(existing);
+  next.set(chunk, existing.byteLength);
+  store.files.set(uri, next);
+}
+
+function sourceScheme(uri: string): string | null {
+  const match = /^([a-z][a-z0-9+.-]*):/i.exec(uri);
+  if (match) return match[1]!.toLowerCase();
+  return uri.startsWith('/') ? 'file' : null;
+}
+
+function emitImportProgress(operationId: string, bytesCopied: number, totalBytes: number): void {
+  store.counters.nativeImportProgressEvents += 1;
+  for (const listener of [...store.importProgressListeners]) {
+    try {
+      listener({ operationId, bytesCopied, totalBytes });
+    } catch {
+      // Native events are delivered out-of-band; listener errors must not
+      // break the copy loop.
+    }
+  }
+}
+
+const fakeJamSyncFilesModule = {
+  async copyAndHashAsync(
+    sourceUri: string,
+    destinationUri: string,
+    operationId: string,
+    _progressIntervalMs: number,
+  ): Promise<{ sha256: string; sizeBytes: number }> {
+    store.counters.nativeImportCalls += 1;
+    let destinationCreated = false;
+    const cancelled = () => store.importCancellationFlags.get(operationId) === true;
+    const cancelledError = () => nativeImportError('ERR_IMPORT_CANCELLED', 'Import cancelled');
+
+    try {
+      if (cancelled()) throw cancelledError();
+      const scheme = sourceScheme(sourceUri);
+      if (scheme !== 'file' && scheme !== 'content') {
+        throw nativeImportError(
+          'ERR_IMPORT_UNSUPPORTED_SOURCE',
+          `Unsupported import source URI: ${sourceUri}`,
+        );
+      }
+      const destinationScheme = destinationUri.startsWith('/')
+        ? 'file'
+        : /^file:/i.test(destinationUri)
+          ? 'file'
+          : null;
+      if (destinationScheme !== 'file') {
+        throw nativeImportError(
+          'ERR_IMPORT_DESTINATION',
+          `Unable to write import destination: Unsupported destination URI: ${destinationUri}`,
+        );
+      }
+
+      const data = store.files.get(sourceUri);
+      if (!data) {
+        throw nativeImportError(
+          'ERR_IMPORT_SOURCE',
+          `Unable to read import source: File not found: ${sourceUri}`,
+        );
+      }
+
+      store.files.set(destinationUri, new Uint8Array(0));
+      destinationCreated = true;
+      const hash = createHash('sha256');
+      const totalBytes = store.config.nativeImportUnknownSize ? -1 : data.byteLength;
+      let offset = 0;
+
+      while (offset < data.byteLength) {
+        if (cancelled()) throw cancelledError();
+        if (
+          store.config.nativeImportReadError &&
+          offset >= store.config.nativeImportReadErrorAfterBytes
+        ) {
+          throw nativeImportError(
+            'ERR_IMPORT_SOURCE',
+            `Unable to read import source: ${store.config.nativeImportReadError.message}`,
+          );
+        }
+        const chunk = data.subarray(
+          offset,
+          Math.min(data.byteLength, offset + NATIVE_IMPORT_CHUNK_BYTES),
+        );
+        store.counters.nativeImportReadCalls += 1;
+
+        if (
+          store.config.nativeImportWriteError &&
+          offset + chunk.byteLength > store.config.nativeImportWriteErrorAfterBytes
+        ) {
+          const allowed = Math.max(
+            0,
+            Math.min(
+              chunk.byteLength,
+              store.config.nativeImportWriteErrorAfterBytes - offset,
+            ),
+          );
+          if (allowed > 0) {
+            appendDestinationBytes(destinationUri, chunk.subarray(0, allowed));
+            store.counters.nativeImportWriteCalls += 1;
+            store.counters.nativeImportBytes += allowed;
+          }
+          throw nativeImportError(
+            'ERR_IMPORT_DESTINATION',
+            `Unable to write import destination: ${store.config.nativeImportWriteError.message}`,
+          );
+        }
+
+        appendDestinationBytes(destinationUri, chunk);
+        store.counters.nativeImportWriteCalls += 1;
+        store.counters.nativeImportBytes += chunk.byteLength;
+        hash.update(chunk);
+        offset += chunk.byteLength;
+        store.config.onNativeImportChunk?.({
+          sourceUri,
+          destinationUri,
+          operationId,
+          offset,
+          bytes: chunk.byteLength,
+        });
+        if (cancelled()) throw cancelledError();
+        emitImportProgress(operationId, offset, totalBytes);
+        if (cancelled()) throw cancelledError();
+      }
+
+      return { sha256: hash.digest('hex'), sizeBytes: offset };
+    } catch (error) {
+      if (destinationCreated) store.files.delete(destinationUri);
+      throw error;
+    } finally {
+      store.importCancellationFlags.delete(operationId);
+    }
+  },
+
+  async cancelAsync(operationId: string): Promise<void> {
+    store.counters.nativeImportCancelCalls += 1;
+    store.importCancellationFlags.set(operationId, true);
+  },
+
+  addListener(
+    eventName: string,
+    listener: (event: { operationId: string; bytesCopied: number; totalBytes: number }) => void,
+  ): { remove(): void } {
+    if (eventName !== 'importProgress') {
+      return { remove: () => undefined };
+    }
+    store.importProgressListeners.add(listener);
+    return {
+      remove: () => {
+        store.importProgressListeners.delete(listener);
+      },
+    };
+  },
+};
+
+export const expoModule = {
+  requireOptionalNativeModule(name: string) {
+    if (name !== 'JamSyncFiles') return null;
+    return store.config.nativeImportModuleAvailable ? fakeJamSyncFilesModule : null;
+  },
+};
+
 export const fakeFs = {
   get files() {
     return store.files;
@@ -296,6 +551,9 @@ export const fakeFs = {
   },
   get openHandles() {
     return store.openHandles;
+  },
+  get nativeImportListenerCount() {
+    return store.importProgressListeners.size;
   },
   reset: () => store.reset(),
   putFile: (uri: string, bytes: Uint8Array) => store.putFile(uri, bytes),

@@ -14,6 +14,7 @@ export type TransferStage =
   | 'guestResumeRead'
   | 'guestSinkWrite'
   | 'guestSha256'
+  | 'guestSha256Native'
   | 'guestPromote'
   | 'guestSqliteInsert';
 
@@ -198,6 +199,7 @@ const STAGE_ORDER: readonly TransferStage[] = [
   'guestResumeRead',
   'guestSinkWrite',
   'guestSha256',
+  'guestSha256Native',
   'guestPromote',
   'guestSqliteInsert',
 ];

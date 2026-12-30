@@ -1,7 +1,7 @@
 import { Buffer } from 'buffer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { SessionSummary } from '@jamsync/core';
+import { PROTOCOL_VERSION, type SessionSummary, type Track } from '@jamsync/core';
 
 const net = vi.hoisted(() => ({
   connectionListener: null as ((socket: unknown) => void) | null,
@@ -303,6 +303,72 @@ function hostedTrack(id: string, uri: string, data: Uint8Array) {
       addedAt: 1,
     },
   };
+}
+
+function maskedClientTextFrame(payload: string): Buffer {
+  const body = Buffer.from(payload, 'utf8');
+  const mask = Buffer.from([1, 2, 3, 4]);
+  let header: Buffer;
+  if (body.length < 126) {
+    header = Buffer.alloc(2);
+    header[1] = 0x80 | body.length;
+  } else if (body.length < 65_536) {
+    header = Buffer.alloc(4);
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(body.length, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[1] = 0x80 | 127;
+    header.writeUInt32BE(0, 2);
+    header.writeUInt32BE(body.length, 6);
+  }
+  header[0] = 0x80 | 0x1;
+  const frame = Buffer.alloc(header.length + 4 + body.length);
+  header.copy(frame, 0);
+  mask.copy(frame, header.length);
+  for (let index = 0; index < body.length; index += 1) {
+    frame[header.length + 4 + index] =
+      (body[index] as number) ^ (mask[index % 4] as number);
+  }
+  return frame;
+}
+
+function decodeUnmaskedServerFrames(buffer: Buffer): Array<{ opcode: number; text: string }> {
+  const frames: Array<{ opcode: number; text: string }> = [];
+  let offset = 0;
+  while (offset + 2 <= buffer.length) {
+    const opcode = (buffer[offset] as number) & 0x0f;
+    let length = (buffer[offset + 1] as number) & 0x7f;
+    offset += 2;
+    if (length === 126) {
+      if (offset + 2 > buffer.length) break;
+      length = buffer.readUInt16BE(offset);
+      offset += 2;
+    } else if (length === 127) {
+      if (offset + 8 > buffer.length) break;
+      length = buffer.readUInt32BE(offset + 4);
+      offset += 8;
+    }
+    if (offset + length > buffer.length) break;
+    frames.push({ opcode, text: buffer.subarray(offset, offset + length).toString('utf8') });
+    offset += length;
+  }
+  return frames;
+}
+
+function serverMessageTracks(tracks: Array<{ id: string; title: string }>): Track[] {
+  return tracks.map((item, index) => ({
+    id: item.id,
+    title: item.title,
+    artist: 'Host',
+    album: '',
+    durationMs: 1000,
+    mimeType: 'audio/mpeg',
+    sizeBytes: 100 + index,
+    sha256: `${(index + 1).toString(16).repeat(64)}`.slice(0, 64),
+    artworkColor: '#D6FF3F',
+    addedAt: 1,
+  }));
 }
 
 function withPlainSubarray<T>(fn: () => T): T {
@@ -713,5 +779,104 @@ describe('JamSyncServer request handling', () => {
     expect(report.stages.hostFileRead).toMatchObject({ count: 2, bytes: data.byteLength });
     expect(report.stages.hostSocketWrite).toMatchObject({ count: 2, bytes: data.byteLength });
     expect(Buffer.from(socket.responseParts().body).equals(Buffer.from(data))).toBe(true);
+  });
+
+  it('streams a full track and independent Ranges to simultaneous guests', async () => {
+    const data = bytes(TRACK_STREAM_CHUNK_BYTES * 2 + 2345, 83);
+    const uri = `${tracksDirectory}concurrent.mp3`;
+    fakeFs.putFile(uri, data);
+    const hosted = hostedTrack('concurrent', uri, data);
+    const first = await startServer(undefined, () => hosted);
+    const listener = net.connectionListener;
+    if (!listener) throw new Error('Expected the server to register a connection listener');
+    const sockets = [first, new FakeSocket(), new FakeSocket()];
+    for (const socket of sockets.slice(1)) listener(socket);
+
+    const rangeStart = 123_456;
+    const rangeEnd = data.byteLength - 543_210;
+    feed(sockets[0]!, 'GET /track/concurrent HTTP/1.1\r\nHost: x\r\n\r\n');
+    feed(
+      sockets[1]!,
+      `GET /track/concurrent HTTP/1.1\r\nHost: x\r\nRange: bytes=${rangeStart}-${rangeEnd}\r\n\r\n`,
+    );
+    feed(sockets[2]!, 'GET /track/concurrent HTTP/1.1\r\nHost: x\r\n\r\n');
+    await Promise.all(sockets.map(waitForDone));
+
+    expect(Buffer.from(sockets[0]!.responseParts().body).equals(Buffer.from(data))).toBe(true);
+    expect(Buffer.from(sockets[2]!.responseParts().body).equals(Buffer.from(data))).toBe(true);
+    const ranged = sockets[1]!.responseParts();
+    expect(ranged.head.startsWith('HTTP/1.1 206 Partial Content')).toBe(true);
+    expect(ranged.head).toContain(`Content-Range: bytes ${rangeStart}-${rangeEnd}/${data.byteLength}`);
+    expect(
+      Buffer.from(ranged.body).equals(Buffer.from(data.subarray(rangeStart, rangeEnd + 1))),
+    ).toBe(true);
+    expect(fakeFs.openHandles).toBe(0);
+    expect(fakeFs.counters.legacyReadCalls).toBe(0);
+  });
+
+  it('sends the ordered initial queue to joining clients after welcome', async () => {
+    const ordered = serverMessageTracks([
+      { id: '1', title: 'First' },
+      { id: '2', title: 'Second' },
+      { id: '3', title: 'Third' },
+    ]);
+    const current = ordered[0]!;
+    const upcoming = ordered.slice(1);
+    const state = {
+      trackId: current.id,
+      positionMs: 0,
+      rate: 1,
+      epochMs: 1000,
+      playing: false,
+    };
+    const socket = await startServer(undefined, () => null, {
+      getPlayback: () => ({ track: current, state, queue: upcoming }),
+    });
+
+    feed(
+      socket,
+      [
+        'GET /ws HTTP/1.1',
+        'Host: x',
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+        'Sec-WebSocket-Version: 13',
+        '',
+        '',
+      ].join('\r\n'),
+    );
+    const beforeHello = socket.written.length;
+    feed(
+      socket,
+      maskedClientTextFrame(
+        JSON.stringify({
+          v: PROTOCOL_VERSION,
+          type: 'hello',
+          sessionId: 'session-1',
+          guestId: 'guest-1',
+          displayName: 'Guest',
+          token: 'secret',
+        }),
+      ),
+    );
+
+    const frames = socket.written
+      .slice(beforeHello)
+      .flatMap((buffer) => decodeUnmaskedServerFrames(buffer));
+    const messages = frames
+      .filter((frame) => frame.opcode === 0x1)
+      .map((frame) => JSON.parse(frame.text) as { type: string; [key: string]: unknown });
+    expect(messages.map((message) => message.type)).toEqual([
+      'welcome',
+      'queue',
+      'guests',
+    ]);
+    expect(messages[0]!.track).toMatchObject({ id: current.id });
+    const queueMessage = messages[1]!;
+    expect(queueMessage.currentTrackId).toBe(current.id);
+    expect((queueMessage.tracks as Track[]).map((track) => track.id)).toEqual(
+      upcoming.map((track) => track.id),
+    );
   });
 });

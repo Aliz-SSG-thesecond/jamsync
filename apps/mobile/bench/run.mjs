@@ -40,6 +40,13 @@ const { sha256 } = require('js-sha256');
 const MIB = 1024 * 1024;
 const CHUNK_SIZE = MIB;
 const WRITE_CHUNK_SIZE = 512 * 1024;
+// Mirrors the fixed buffer used by the Kotlin/Swift single-pass module.
+const NATIVE_IMPORT_BUFFER_BYTES = 256 * 1024;
+const IMPORT_CONCURRENCY_SWEEP = {
+  sizeMiB: 5,
+  files: 6,
+  workers: [1, 2, 3, 4, 6],
+};
 const IMPORT_CASES = [
   { sizeMiB: 5, files: 4 },
   { sizeMiB: 10, files: 4 },
@@ -99,12 +106,15 @@ const roundInt = (value) => Math.round(value);
 
 function memorySnapshot() {
   const usage = process.memoryUsage();
+  const cpu = process.cpuUsage();
   return {
     rssMiB: round(usage.rss / MIB, 1),
     heapUsedMiB: round(usage.heapUsed / MIB, 1),
     externalMiB: round(usage.external / MIB, 1),
     arrayBuffersMiB: round(usage.arrayBuffers / MIB, 1),
     maxRssMiB: round(process.resourceUsage().maxRSS / 1024, 1),
+    cpuUserMs: round(cpu.user / 1000, 1),
+    cpuSystemMs: round(cpu.system / 1000, 1),
   };
 }
 
@@ -126,6 +136,14 @@ function createCounters() {
 
 const counterPerFile = (target) =>
   Object.fromEntries(Object.entries(target).map(([key, value]) => [key, round(value, 2)]));
+
+function createStageTimings() {
+  return {
+    readMs: 0,
+    writeMs: 0,
+    hashMs: 0,
+  };
+}
 
 function medianCounterValues(runs) {
   const keys = Object.keys(runs[0].counters);
@@ -155,7 +173,7 @@ async function makeSources(count, size, dir) {
 }
 
 /** Read through a sequential handle and hash directly, mirroring FileHandle.readBytes. */
-async function hashFileOptimized(uri, totalBytes, counters, signal) {
+async function hashFileOptimized(uri, totalBytes, counters, signal, timings) {
   const handle = await open(uri, 'r');
   counters.opens += 1;
   const hash = sha256.create();
@@ -170,16 +188,20 @@ async function hashFileOptimized(uri, totalBytes, counters, signal) {
       const length = Math.min(CHUNK_SIZE, totalBytes - position);
       const buffer = Buffer.allocUnsafe(length);
       let bytesRead = 0;
+      const readStart = performance.now();
       while (bytesRead < length) {
         const result = await handle.read(buffer, bytesRead, length - bytesRead, position + bytesRead);
         if (result.bytesRead <= 0) break;
         bytesRead += result.bytesRead;
       }
+      if (timings) timings.readMs += performance.now() - readStart;
       if (bytesRead <= 0) throw new Error('Short read while fingerprinting');
       counters.readCalls += 1;
       counters.readBytes += bytesRead;
       const view = buffer.subarray(0, bytesRead);
+      const hashStart = performance.now();
       hash.update(view);
+      if (timings) timings.hashMs += performance.now() - hashStart;
       counters.hashCalls += 1;
       counters.hashBytes += bytesRead;
       position += bytesRead;
@@ -196,7 +218,7 @@ async function hashFileOptimized(uri, totalBytes, counters, signal) {
  * Android content-provider skip cost; it captures extra native opens and
  * Base64 encode/decode work.
  */
-async function hashFileLegacyMirror(uri, totalBytes, counters, signal) {
+async function hashFileLegacyMirror(uri, totalBytes, counters, signal, timings) {
   const hash = sha256.create();
   let position = 0;
   while (position < totalBytes) {
@@ -210,6 +232,7 @@ async function hashFileLegacyMirror(uri, totalBytes, counters, signal) {
     counters.opens += 1;
     const buffer = Buffer.allocUnsafe(length);
     let bytesRead = 0;
+    const readStart = performance.now();
     try {
       while (bytesRead < length) {
         const result = await handle.read(buffer, bytesRead, length - bytesRead, position + bytesRead);
@@ -219,14 +242,17 @@ async function hashFileLegacyMirror(uri, totalBytes, counters, signal) {
     } finally {
       await handle.close();
     }
+    if (timings) timings.readMs += performance.now() - readStart;
     if (bytesRead <= 0) throw new Error('Short read while fingerprinting');
     counters.readCalls += 1;
     counters.readBytes += bytesRead;
+    const hashStart = performance.now();
     const encoded = buffer.subarray(0, bytesRead).toString('base64');
     counters.base64Chunks += 1;
     counters.base64Bytes += bytesRead;
     const decoded = Buffer.from(encoded, 'base64');
     hash.update(decoded);
+    if (timings) timings.hashMs += performance.now() - hashStart;
     counters.hashCalls += 1;
     counters.hashBytes += bytesRead;
     position += bytesRead;
@@ -234,7 +260,7 @@ async function hashFileLegacyMirror(uri, totalBytes, counters, signal) {
   return hash.hex();
 }
 
-async function streamCopyFile(source, destination, sizeBytes, counters) {
+async function streamCopyFile(source, destination, sizeBytes, counters, timings) {
   const sourceHandle = await open(source, 'r');
   counters.opens += 1;
   const destinationHandle = await open(destination, 'w');
@@ -244,10 +270,13 @@ async function streamCopyFile(source, destination, sizeBytes, counters) {
     while (position < sizeBytes) {
       const length = Math.min(CHUNK_SIZE, sizeBytes - position);
       const buffer = Buffer.allocUnsafe(length);
+      const readStart = performance.now();
       const { bytesRead } = await sourceHandle.read(buffer, 0, length, position);
+      if (timings) timings.readMs += performance.now() - readStart;
       if (bytesRead <= 0) throw new Error('Short read while copying');
       counters.readCalls += 1;
       counters.readBytes += bytesRead;
+      const writeStart = performance.now();
       let written = 0;
       while (written < bytesRead) {
         const result = await destinationHandle.write(
@@ -259,6 +288,7 @@ async function streamCopyFile(source, destination, sizeBytes, counters) {
         if (result.bytesWritten <= 0) throw new Error('Short write while copying');
         written += result.bytesWritten;
       }
+      if (timings) timings.writeMs += performance.now() - writeStart;
       counters.writeCalls += 1;
       counters.writeBytes += bytesRead;
       position += bytesRead;
@@ -278,6 +308,7 @@ async function streamCopyAndHashFile(
   counters,
   signal,
   onProgress,
+  timings,
 ) {
   const sourceHandle = await open(source, 'r');
   counters.opens += 1;
@@ -294,11 +325,14 @@ async function streamCopyAndHashFile(
       }
       const length = Math.min(CHUNK_SIZE, sizeBytes - position);
       const buffer = Buffer.allocUnsafe(length);
+      const readStart = performance.now();
       const { bytesRead } = await sourceHandle.read(buffer, 0, length, position);
+      if (timings) timings.readMs += performance.now() - readStart;
       if (bytesRead <= 0) throw new Error('Short read while importing');
       counters.readCalls += 1;
       counters.readBytes += bytesRead;
       const view = buffer.subarray(0, bytesRead);
+      const writeStart = performance.now();
       const writePromise = (async () => {
         let written = 0;
         while (written < bytesRead) {
@@ -313,8 +347,11 @@ async function streamCopyAndHashFile(
         }
       })();
       // Overlap JS hashing with the in-flight native write, matching production.
+      const hashStart = performance.now();
       hash.update(view);
+      if (timings) timings.hashMs += performance.now() - hashStart;
       await writePromise;
+      if (timings) timings.writeMs += performance.now() - writeStart;
       counters.writeCalls += 1;
       counters.writeBytes += bytesRead;
       counters.hashCalls += 1;
@@ -331,6 +368,87 @@ async function streamCopyAndHashFile(
   return hash.hex();
 }
 
+/**
+ * Synthetic Node mirror of the Android/iOS JamSyncFiles loop: one source open,
+ * one destination open, a reused 256 KiB buffer, sequential read -> write ->
+ * SHA-256 update until EOF, with no audio bytes represented as crossing the
+ * React Native bridge. This is NOT a device measurement.
+ */
+async function nativeMirrorCopyAndHash(
+  source,
+  destination,
+  knownSizeBytes,
+  counters,
+  timings,
+  signal,
+  onProgress,
+) {
+  const sourceHandle = await open(source, 'r');
+  counters.opens += 1;
+  const destinationHandle = await open(destination, 'w');
+  counters.opens += 1;
+  const hash = sha256.create();
+  const buffer = Buffer.allocUnsafe(NATIVE_IMPORT_BUFFER_BYTES);
+  try {
+    let position = 0;
+    while (knownSizeBytes === null || position < knownSizeBytes) {
+      if (signal?.aborted) {
+        const error = new Error('Import cancelled');
+        error.name = 'AbortError';
+        throw error;
+      }
+      const maxLength =
+        knownSizeBytes === null
+          ? NATIVE_IMPORT_BUFFER_BYTES
+          : Math.min(NATIVE_IMPORT_BUFFER_BYTES, knownSizeBytes - position);
+      const readStart = performance.now();
+      const { bytesRead } = await sourceHandle.read(
+        buffer,
+        0,
+        maxLength,
+        knownSizeBytes === null ? null : position,
+      );
+      if (timings) timings.readMs += performance.now() - readStart;
+      if (bytesRead <= 0) {
+        if (knownSizeBytes !== null && position < knownSizeBytes) {
+          throw new Error('Short read while importing');
+        }
+        break;
+      }
+      counters.readCalls += 1;
+      counters.readBytes += bytesRead;
+      const writeStart = performance.now();
+      let written = 0;
+      while (written < bytesRead) {
+        const result = await destinationHandle.write(
+          buffer,
+          written,
+          bytesRead - written,
+          position + written,
+        );
+        if (result.bytesWritten <= 0) throw new Error('Short write while importing');
+        written += result.bytesWritten;
+      }
+      if (timings) timings.writeMs += performance.now() - writeStart;
+      counters.writeCalls += 1;
+      counters.writeBytes += bytesRead;
+      const hashStart = performance.now();
+      hash.update(buffer.subarray(0, bytesRead));
+      if (timings) timings.hashMs += performance.now() - hashStart;
+      counters.hashCalls += 1;
+      counters.hashBytes += bytesRead;
+      position += bytesRead;
+      onProgress?.(position);
+    }
+    counters.copyCalls += 1;
+    counters.copyBytes += position;
+    return { sha256: hash.hex(), sizeBytes: position };
+  } finally {
+    await sourceHandle.close();
+    await destinationHandle.close();
+  }
+}
+
 let benchImportStagingSequence = 0;
 
 function makeImportAdapter(destinationDir, mirror, approach) {
@@ -339,14 +457,27 @@ function makeImportAdapter(destinationDir, mirror, approach) {
     hashMs: 0,
     copyMs: 0,
     singlePassMs: 0,
+    nativeImportMs: 0,
+    timings: createStageTimings(),
     counters: createCounters(),
+  };
+  const finishStaged = async (staging, digest) => {
+    const existing = known.get(digest);
+    if (existing) {
+      await rm(staging, { force: true });
+      return { track: existing, duplicate: true };
+    }
+    const destination = join(destinationDir, `${digest}.mp3`);
+    await rename(staging, destination);
+    known.set(digest, destination);
+    return { track: destination, duplicate: false };
   };
   return {
     known,
     stats,
     async importOne(item, context) {
-      const size = (await stat(item.uri)).size;
       if (approach === 'singlePass') {
+        const size = (await stat(item.uri)).size;
         context.onPhase('copying', 0);
         const staging = join(
           destinationDir,
@@ -362,26 +493,61 @@ function makeImportAdapter(destinationDir, mirror, approach) {
           (bytes) => {
             if (size > 0) context.onPhase('copying', Math.min(0.99, bytes / size));
           },
+          stats.timings,
         );
         stats.singlePassMs += performance.now() - start;
-        const existing = known.get(digest);
-        if (existing) {
-          await rm(staging, { force: true });
-          return { track: existing, duplicate: true };
-        }
-        const destination = join(destinationDir, `${digest}.mp3`);
-        await rename(staging, destination);
+        const result = await finishStaged(staging, digest);
         context.onPhase('saving', 1);
-        known.set(digest, destination);
-        return { track: destination, duplicate: false };
+        return result;
       }
 
+      if (approach === 'nativeSinglePass' || approach === 'nativeContentStream') {
+        context.onPhase('copying', 0);
+        const staging = join(
+          destinationDir,
+          `.import-${process.pid}-${benchImportStagingSequence++}.importing`,
+        );
+        const size =
+          approach === 'nativeSinglePass' ? (await stat(item.uri)).size : null;
+        const start = performance.now();
+        const result = await nativeMirrorCopyAndHash(
+          item.uri,
+          staging,
+          size,
+          stats.counters,
+          stats.timings,
+          context.signal,
+          (bytes) => {
+            if (size !== null && size > 0) {
+              context.onPhase('copying', Math.min(0.99, bytes / size));
+            }
+          },
+        );
+        stats.nativeImportMs += performance.now() - start;
+        const finished = await finishStaged(staging, result.sha256);
+        context.onPhase('saving', 1);
+        return finished;
+      }
+
+      const size = (await stat(item.uri)).size;
       context.onPhase('hashing', 0);
       const hashStart = performance.now();
       const digest =
         mirror === 'legacy'
-          ? await hashFileLegacyMirror(item.uri, size, stats.counters, context.signal)
-          : await hashFileOptimized(item.uri, size, stats.counters, context.signal);
+          ? await hashFileLegacyMirror(
+              item.uri,
+              size,
+              stats.counters,
+              context.signal,
+              stats.timings,
+            )
+          : await hashFileOptimized(
+              item.uri,
+              size,
+              stats.counters,
+              context.signal,
+              stats.timings,
+            );
       stats.hashMs += performance.now() - hashStart;
       const existing = known.get(digest);
       if (existing) return { track: existing, duplicate: true };
@@ -396,7 +562,7 @@ function makeImportAdapter(destinationDir, mirror, approach) {
         stats.counters.copyCalls += 1;
         stats.counters.copyBytes += size;
       } else {
-        await streamCopyFile(item.uri, staging, size, stats.counters);
+        await streamCopyFile(item.uri, staging, size, stats.counters, stats.timings);
       }
       const copied = await stat(staging);
       if (copied.size !== size) throw new Error('Incomplete import copy');
@@ -428,11 +594,49 @@ async function nodeCryptoDigest(uri, totalBytes) {
   return hash.digest('hex');
 }
 
+/**
+ * Synthetic Node mirror of File.digest('SHA-256'): read the finished file once
+ * through a native-style handle and hash with Node's native OpenSSL crypto.
+ * This models the trade-off made by the mobile native digest path (one extra
+ * sequential read substituted for per-chunk JS SHA-256), not device speed.
+ */
+async function nodeNativeDigestFile(uri, totalBytes, counters) {
+  const handle = await open(uri, 'r');
+  counters.opens += 1;
+  const hash = createHash('sha256');
+  try {
+    let position = 0;
+    while (position < totalBytes) {
+      const length = Math.min(CHUNK_SIZE, totalBytes - position);
+      const buffer = Buffer.allocUnsafe(length);
+      const { bytesRead } = await handle.read(buffer, 0, length, position);
+      if (bytesRead <= 0) throw new Error('Short read while computing native digest');
+      counters.readCalls += 1;
+      counters.readBytes += bytesRead;
+      hash.update(buffer.subarray(0, bytesRead));
+      position += bytesRead;
+    }
+  } finally {
+    await handle.close();
+  }
+  return hash.digest('hex');
+}
+
 function summarizeImportRuns(runs, count, fileBytes) {
   const medianWall = nearestRank(runs.map((run) => run.wallMs));
-  const medianHash = nearestRank(runs.map((run) => run.hashMs));
-  const medianCopy = nearestRank(runs.map((run) => run.copyMs));
+  const medianHash = nearestRank(runs.map((run) => run.hashMs ?? 0));
+  const medianCopy = nearestRank(runs.map((run) => run.copyMs ?? 0));
   const medianSinglePass = nearestRank(runs.map((run) => run.singlePassMs ?? 0));
+  const medianNativeImport = nearestRank(runs.map((run) => run.nativeImportMs ?? 0));
+  const medianReadMs = nearestRank(
+    runs.map((run) => run.timings?.readMs ?? run.readMs ?? 0),
+  );
+  const medianWriteMs = nearestRank(
+    runs.map((run) => run.timings?.writeMs ?? run.writeMs ?? 0),
+  );
+  const medianHashSyncMs = nearestRank(
+    runs.map((run) => run.timings?.hashMs ?? run.hashSyncMs ?? 0),
+  );
   const medianCounterValuesForRun = medianCounterValues(runs);
   const perFileCounters = counterPerFile(
     Object.fromEntries(
@@ -447,6 +651,10 @@ function summarizeImportRuns(runs, count, fileBytes) {
       hash: round(medianHash / count),
       copyAndPromote: round(medianCopy / count),
       singlePassStreamAndHash: round(medianSinglePass / count),
+      nativeImportStreamAndHash: round(medianNativeImport / count),
+      read: round(medianReadMs / count),
+      write: round(medianWriteMs / count),
+      sha256: round(medianHashSyncMs / count),
     },
     ioCountersPerFile: perFileCounters,
     reasoning: {
@@ -482,6 +690,8 @@ async function benchImportMirror(mirror, approach, sources, sizeBytes) {
       hashMs: adapter.stats.hashMs,
       copyMs: adapter.stats.copyMs,
       singlePassMs: adapter.stats.singlePassMs,
+      nativeImportMs: adapter.stats.nativeImportMs,
+      timings: adapter.stats.timings,
       counters: adapter.stats.counters,
     });
   }
@@ -513,6 +723,8 @@ async function benchImportMirror(mirror, approach, sources, sizeBytes) {
       hashMs: adapter.stats.hashMs,
       copyMs: adapter.stats.copyMs,
       singlePassMs: adapter.stats.singlePassMs,
+      nativeImportMs: adapter.stats.nativeImportMs,
+      timings: adapter.stats.timings,
       counters: adapter.stats.counters,
     });
   }
@@ -537,8 +749,23 @@ async function benchImports() {
       files,
       concurrency: CONCURRENCY,
       reps: REPS,
+      // Existing JS-mediated path: native FileHandle read/write per 1 MiB
+      // chunk through the bridge, hashing in JS.
       hashThenCopy: await benchImportMirror('optimized', 'hashFirst', sources, sizeBytes),
       singlePass: await benchImportMirror('optimized', 'singlePass', sources, sizeBytes),
+      // Synthetic Node mirrors of the native module's sequential 256 KiB loop.
+      nativeSinglePass: await benchImportMirror(
+        'optimized',
+        'nativeSinglePass',
+        sources,
+        sizeBytes,
+      ),
+      nativeContentStream: await benchImportMirror(
+        'optimized',
+        'nativeContentStream',
+        sources,
+        sizeBytes,
+      ),
       ...(COMPARE
         ? { legacyMirror: await benchImportMirror('legacy', 'hashFirst', sources, sizeBytes) }
         : {}),
@@ -546,6 +773,62 @@ async function benchImports() {
     results[`${sizeMiB}MiB`] = entry;
   }
   return results;
+}
+
+async function benchImportConcurrency() {
+  const { sizeMiB, files, workers } = IMPORT_CONCURRENCY_SWEEP;
+  const sizeBytes = sizeMiB * MIB;
+  const sources = await makeSources(
+    files,
+    sizeBytes,
+    join(pickedDir, `concurrency-${sizeMiB}MiB`),
+  );
+  const results = {};
+  for (const workersCount of workers) {
+    const runs = [];
+    for (let rep = 0; rep < REPS; rep += 1) {
+      const dest = join(destDir, `concurrency-${sizeBytes}-${workersCount}-${rep}`);
+      await mkdir(dest, { recursive: true });
+      const adapter = makeImportAdapter(dest, 'optimized', 'nativeSinglePass');
+      const start = performance.now();
+      const outcome = await runImportBatch(
+        sources,
+        (item, context) => adapter.importOne(item, context),
+        { concurrency: workersCount },
+      );
+      const wallMs = performance.now() - start;
+      if (outcome.imported.length !== sources.length || outcome.failures.length > 0) {
+        throw new Error(`Unexpected concurrency sweep result for ${workersCount} workers`);
+      }
+      runs.push({
+        wallMs,
+        hashMs: adapter.stats.hashMs,
+        copyMs: adapter.stats.copyMs,
+        singlePassMs: adapter.stats.singlePassMs,
+        nativeImportMs: adapter.stats.nativeImportMs,
+        timings: adapter.stats.timings,
+        counters: adapter.stats.counters,
+      });
+    }
+    results[`${workersCount}workers`] = {
+      workers: workersCount,
+      ...summarizeImportRuns(runs, sources.length, sizeBytes),
+    };
+  }
+  const fastestSyntheticConfig =
+    Object.entries(results).sort(
+      ([, left], [, right]) => left.wallMedianMs - right.wallMedianMs,
+    )[0]?.[0] ?? null;
+  return {
+    fileSizeMiB: sizeMiB,
+    files: sources.length,
+    reps: REPS,
+    workersTried: workers,
+    fastestSyntheticConfig,
+    results,
+    limitation:
+      'Synthetic Node/Linux mirror of the native single-pass copy+hash loop over temp files. Node libuv threadpool, JS-level hashing, page cache and CPU differ from Android/iOS providers and storage, so this sweep is evidence about the mirror only and does not prove a worker count is optimal on a physical device.',
+  };
 }
 
 function startRangeServer(payload) {
@@ -931,6 +1214,18 @@ async function benchDownloadMirror(
         ...(freshMetrics ? { metrics: freshMetrics } : {}),
       });
       freshDigest = sink.digest();
+    } else if (mirror === 'nativeDigest') {
+      await downloadWithResume({
+        url: `${baseUrl}/file/${sizeMiB}`,
+        expectedBytes: sizeBytes,
+        openSink: async () => createNodePlainSink(freshTarget, freshCounters),
+        fetchImpl: fetch,
+      });
+      const verifyStart = performance.now();
+      const beforeRead = freshCounters.readBytes;
+      freshDigest = await nodeNativeDigestFile(freshTarget, sizeBytes, freshCounters);
+      verifyMs = performance.now() - verifyStart;
+      verifyReadBytes = freshCounters.readBytes - beforeRead;
     } else {
       await downloadWithResume({
         url: `${baseUrl}/file/${sizeMiB}`,
@@ -1010,6 +1305,21 @@ async function benchDownloadMirror(
         throw new Error(`Resume ${mirror} did not report resumedFrom=${half}`);
       }
       resumeDigest = sink.digest();
+    } else if (mirror === 'nativeDigest') {
+      const result = await downloadWithResume({
+        url: `${baseUrl}/file/${sizeMiB}`,
+        expectedBytes: sizeBytes,
+        openSink: async () => createNodePlainSink(resumeTarget, resumeCounters),
+        fetchImpl: fetch,
+      });
+      if (result.resumedFrom !== half) {
+        throw new Error(`Resume ${mirror} did not report resumedFrom=${half}`);
+      }
+      const verifyStart = performance.now();
+      const beforeRead = resumeCounters.readBytes;
+      resumeDigest = await nodeNativeDigestFile(resumeTarget, sizeBytes, resumeCounters);
+      resumeVerifyMs = performance.now() - verifyStart;
+      resumeVerifyReadBytes = resumeCounters.readBytes - beforeRead;
     } else {
       const result = await downloadWithResume({
         url: `${baseUrl}/file/${sizeMiB}`,
@@ -1087,6 +1397,14 @@ async function benchDownloads() {
         reps: REPS,
         optimized: await benchDownloadMirror(
           'optimized',
+          baseUrl,
+          sizeMiB,
+          sizeBytes,
+          expectedSha,
+          requests,
+        ),
+        nativeDigestMirror: await benchDownloadMirror(
+          'nativeDigest',
           baseUrl,
           sizeMiB,
           sizeBytes,
@@ -1372,6 +1690,98 @@ async function benchTransport() {
   };
 }
 
+async function benchSimultaneousGuests() {
+  const sizeMiB = 10;
+  const sizeBytes = sizeMiB * MIB;
+  const guestCount = 3;
+  const payload = Buffer.allocUnsafe(sizeBytes);
+  for (let offset = 0; offset < payload.length; offset += 4) {
+    payload.writeUInt32LE((offset * 2654435761 + 17) >>> 0, offset);
+  }
+  const expectedSha = createHash('sha256').update(payload).digest('hex');
+  const { base, server } = await startRangeServer(payload);
+  await mkdir(downloadDir, { recursive: true });
+
+  // Concurrent guest downloads mirror the best current Android/iOS path:
+  // write-only sink plus one native digest over the finished file.
+  const downloadRuns = [];
+  const transportRuns = [];
+  const transportSource = join(root, 'simultaneous-transport.bin');
+  await writeFile(transportSource, payload);
+  const transportConfig = {
+    name: 'simultaneous-production-mirror',
+    chunkKiB: TRACK_STREAM_CHUNK_BYTES / 1024,
+    window: TRACK_STREAM_WRITE_WINDOW,
+    perWriteListeners: false,
+  };
+  try {
+    for (let rep = 0; rep < REPS; rep += 1) {
+      const targets = Array.from({ length: guestCount }, (_, index) =>
+        join(downloadDir, `simultaneous-${rep}-${index}.part`),
+      );
+      await Promise.all(targets.map((target) => rm(target, { force: true })));
+      const downloadStarted = performance.now();
+      const guestDurations = await Promise.all(
+        targets.map(async (target) => {
+          const counters = createCounters();
+          const guestStarted = performance.now();
+          await downloadWithResume({
+            url: `${base}/file/${sizeMiB}`,
+            expectedBytes: sizeBytes,
+            openSink: async () => createNodePlainSink(target, counters),
+            fetchImpl: fetch,
+          });
+          const digest = await nodeNativeDigestFile(target, sizeBytes, counters);
+          const disk = await stat(target);
+          if (disk.size !== sizeBytes || digest !== expectedSha) {
+            throw new Error(`Simultaneous guest ${target} failed verification`);
+          }
+          return performance.now() - guestStarted;
+        }),
+      );
+      const wallMs = performance.now() - downloadStarted;
+      await Promise.all(targets.map((target) => rm(target, { force: true })));
+      downloadRuns.push({ wallMs, guestDurations });
+
+      const transportStarted = performance.now();
+      await Promise.all(
+        Array.from({ length: guestCount }, () =>
+          runTransportMirror(transportSource, sizeBytes, transportConfig),
+        ),
+      );
+      transportRuns.push(performance.now() - transportStarted);
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+
+  const medianDownloadWall = nearestRank(downloadRuns.map((run) => run.wallMs));
+  const medianTransportWall = nearestRank(transportRuns);
+  return {
+    guests: guestCount,
+    fileSizeMiB: sizeMiB,
+    reps: REPS,
+    downloads: {
+      wallMedianMs: round(medianDownloadWall),
+      guestDurationMedianMs: round(
+        nearestRank(downloadRuns.flatMap((run) => run.guestDurations)),
+      ),
+      aggregateThroughputMBps: round((guestCount * sizeMiB) / (medianDownloadWall / 1000)),
+      allGuestsVerified: true,
+      wallRepsMs: downloadRuns.map((run) => round(run.wallMs)),
+    },
+    concurrentTransportStreams: {
+      wallMedianMs: round(medianTransportWall),
+      aggregateThroughputMBps: round((guestCount * sizeMiB) / (medianTransportWall / 1000)),
+      wallRepsMs: transportRuns.map((run) => round(run)),
+    },
+    memory: memorySnapshot(),
+    limitation:
+      'Node/Linux localhost mirrors: all guests share one Node process, page cache and loopback interface. Real phones have separate Wi-Fi radios, TCP backpressure, flash storage and native bridge scheduling; use device traces for production capacity decisions.',
+  };
+}
+
 async function main() {
   const memory = { before: memorySnapshot() };
   await mkdir(pickedDir, { recursive: true });
@@ -1383,18 +1793,23 @@ async function main() {
       reps: REPS,
       compareModes: COMPARE,
       scope:
-        'Pure production modules + real temp files + local HTTP Range server; hash/copy/download strategy mirrored in Node. No native Expo/Android/iOS/audio/UI measurement.',
+        'Pure production modules + real temp files + local HTTP Range server; hash/copy/download strategy mirrored in Node. nativeSinglePass/nativeContentStream/nativeDigestMirror are synthetic Node mirrors of the Kotlin/Swift native modules, NOT measurements of Android/iOS native modules, hardware storage/providers, audio/UI, or physical devices.',
       importSizesMiB: IMPORT_CASES.map((entry) => entry.sizeMiB),
       downloadSizesMiB: DOWNLOAD_SIZES_MIB,
       importHashChunkBytes: CHUNK_SIZE,
+      nativeImportBufferBytes: NATIVE_IMPORT_BUFFER_BYTES,
       downloadWriteBufferBytes: WRITE_CHUNK_SIZE,
       hostStreamChunkBytes: TRACK_STREAM_CHUNK_BYTES,
       hostStreamWriteWindow: TRACK_STREAM_WRITE_WINDOW,
+      importConcurrencySweep: IMPORT_CONCURRENCY_SWEEP,
     };
     const imports = await benchImports();
+    const importConcurrency = await benchImportConcurrency();
     memory.afterImports = memorySnapshot();
     const downloads = await benchDownloads();
     memory.afterDownloads = memorySnapshot();
+    const simultaneousGuests = await benchSimultaneousGuests();
+    memory.afterSimultaneousGuests = memorySnapshot();
     const transport = await benchTransport();
     const queue = await benchQueueTransition();
     memory.afterQueue = memorySnapshot();
@@ -1402,7 +1817,9 @@ async function main() {
       environment,
       memory,
       imports,
+      importConcurrency,
       downloads,
+      simultaneousGuests,
       transport,
       ...queue,
     };

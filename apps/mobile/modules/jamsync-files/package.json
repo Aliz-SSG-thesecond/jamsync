@@ -1,0 +1,6 @@
+{
+  "name": "jamsync-files",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Native single-pass copy and SHA-256 import for JamSync file and content URIs."
+}

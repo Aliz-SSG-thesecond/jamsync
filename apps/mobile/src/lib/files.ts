@@ -1,9 +1,10 @@
 import { Buffer } from 'buffer';
-import { File, FileMode, type FileHandle } from 'expo-file-system';
+import { File, FileMode } from 'expo-file-system';
 import * as FileSystem from 'expo-file-system/legacy';
 import { fetch as expoFetch } from 'expo/fetch';
 import { sha256 } from 'js-sha256';
 
+import { copyAndHashNative } from './nativeImport';
 import {
   downloadWithResume,
   type DownloadFetch,
@@ -398,63 +399,6 @@ export interface ImportedAudio {
   originalName: string;
 }
 
-async function copyStreamingNative(
-  sourceUri: string,
-  destination: File,
-  expectedSizeBytes: number,
-  options: { signal?: AbortSignal; onPhase?: (phase: 'copying', ratio: number) => void },
-): Promise<boolean> {
-  const reader = openNativeFileReader(sourceUri);
-  if (!reader) return false;
-  let writer: FileHandle | null = null;
-  try {
-    destination.create({ intermediates: true, overwrite: true });
-    writer = destination.open(FileMode.WriteOnly);
-    let copied = 0;
-    while (expectedSizeBytes <= 0 || copied < expectedSizeBytes) {
-      if (options.signal?.aborted) throw abortError();
-      const length =
-        expectedSizeBytes > 0
-          ? Math.min(CHUNK_BYTES, expectedSizeBytes - copied)
-          : CHUNK_BYTES;
-      let chunk: Uint8Array;
-      try {
-        chunk = await reader.read(length);
-      } catch (error) {
-        if (options.signal?.aborted || isAbortError(error)) throw abortError();
-        if (copied === 0) return false;
-        throw error;
-      }
-      if (options.signal?.aborted) throw abortError();
-      if (chunk.byteLength <= 0) {
-        if (copied === 0) return false;
-        if (expectedSizeBytes > 0 && copied < expectedSizeBytes) {
-          throw new Error(
-            `Import copy was incomplete (${copied} of ${expectedSizeBytes} bytes)`,
-          );
-        }
-        break;
-      }
-      await writer.writeBytes(chunk as Uint8Array<ArrayBuffer>);
-      copied += chunk.byteLength;
-      options.onPhase?.(
-        'copying',
-        expectedSizeBytes > 0 ? Math.min(0.99, copied / expectedSizeBytes) : 0.99,
-      );
-    }
-    return true;
-  } finally {
-    reader.close();
-    if (writer) {
-      try {
-        writer.close();
-      } catch {
-        // Already closed after a failed write.
-      }
-    }
-  }
-}
-
 async function moveLocalFile(from: string, to: string): Promise<void> {
   try {
     const source = new File(from);
@@ -581,91 +525,27 @@ export interface StagedImport {
   stagingUri: string;
 }
 
-async function stageNativeImportWithHash(
-  sourceUri: string,
-  stagingFile: File,
-  stagingUri: string,
-  options: StageImportOptions,
-): Promise<StagedImport | null> {
-  const reader = openNativeFileReader(sourceUri);
-  if (!reader) return null;
-  const hash = sha256.create();
-  let writer: FileHandle | null = null;
-  let copied = 0;
-  try {
-    stagingFile.create({ intermediates: true, overwrite: true });
-    writer = stagingFile.open(FileMode.WriteOnly);
-    // A local file's 0 means genuinely empty; a content provider's 0 may mean
-    // "size unavailable", so read until EOF in that case.
-    const knownSize =
-      reader.size !== null && reader.size > 0
-        ? reader.size
-        : isContentUri(sourceUri)
-          ? null
-          : 0;
-    while (knownSize === null || copied < knownSize) {
-      if (options.signal?.aborted) throw abortError();
-      const length =
-        knownSize === null ? CHUNK_BYTES : Math.min(CHUNK_BYTES, knownSize - copied);
-      let chunk: Uint8Array;
-      try {
-        chunk = await reader.read(length);
-      } catch (error) {
-        if (options.signal?.aborted || isAbortError(error)) throw abortError();
-        if (copied === 0) return null;
-        throw error;
+function copyProgressReporter(
+  signal: AbortSignal | undefined,
+  onPhase: StageImportOptions['onPhase'],
+): { onProgress: (bytesCopied: number, totalBytes: number) => void } {
+  return {
+    onProgress: (bytesCopied, totalBytes) => {
+      if (signal?.aborted) return;
+      if (totalBytes > 0) {
+        onPhase?.('copying', Math.min(0.99, bytesCopied / totalBytes));
       }
-      if (options.signal?.aborted) throw abortError();
-      if (chunk.byteLength <= 0) {
-        if (copied === 0 && isContentUri(sourceUri)) return null;
-        if (knownSize !== null && copied < knownSize) {
-          throw new Error(
-            `Import copy was incomplete (${copied} of ${knownSize} bytes)`,
-          );
-        }
-        break;
-      }
-      if (knownSize !== null && copied + chunk.byteLength > knownSize) {
-        chunk = chunk.subarray(0, knownSize - copied);
-      }
-      // Start the native write, hash the chunk on the JS thread while that
-      // write is in flight, then wait for both. On failure staging is removed.
-      const writePromise = writer.writeBytes(chunk as Uint8Array<ArrayBuffer>);
-      hash.update(chunk);
-      await writePromise;
-      copied += chunk.byteLength;
-      options.onPhase?.(
-        'copying',
-        knownSize !== null && knownSize > 0
-          ? Math.min(0.99, copied / knownSize)
-          : 0,
-      );
-      if (options.signal?.aborted) throw abortError();
-    }
-    return {
-      sha256: hash.hex(),
-      sizeBytes: copied,
-      stagingUri,
-    };
-  } finally {
-    reader.close();
-    if (writer) {
-      try {
-        writer.close();
-      } catch {
-        // Already closed after a write failure.
-      }
-    }
-  }
+    },
+  };
 }
 
 /**
- * Single-pass import: stream the picked file into a unique `.importing` file
- * while computing its SHA-256. Unique files then promote that same staging
- * file without re-reading the source; verified duplicates delete it. Native
- * handles avoid Base64/legacy positioned reads; content providers without a
- * readable handle use one native copyAsync followed by hashing the staging
- * copy (still never Base64-reading the source).
+ * Single-pass import: the native module streams the picked file into a unique
+ * `.importing` file while computing SHA-256, returning only metadata. Unique
+ * files then promote that same staging file without re-reading the source;
+ * verified duplicates delete it. No audio bytes cross the JS bridge and there
+ * is no copyAsync + rehash fallback: unsupported providers or a missing native
+ * module fail with a meaningful error.
  */
 export async function stageImportedAudioWithHash(
   pickedUri: string,
@@ -679,40 +559,28 @@ export async function stageImportedAudioWithHash(
   try {
     await deleteLocalFile(stagingUri);
     options.onPhase?.('copying', 0);
-    const stagingFile = new File(stagingUri);
-    const canStream =
-      typeof stagingFile.create === 'function' && typeof stagingFile.open === 'function';
-    let staged: StagedImport | null = null;
-    if (canStream) {
-      staged = await stageNativeImportWithHash(pickedUri, stagingFile, stagingUri, options);
-    }
-    if (!staged) {
-      if (canStream) await deleteLocalFile(stagingUri);
-      if (options.signal?.aborted) throw abortError();
-      await FileSystem.copyAsync({ from: pickedUri, to: stagingUri });
-      if (options.signal?.aborted) throw abortError();
-      const fingerprint = await fingerprintFile(stagingUri, {
-        ...(options.signal ? { signal: options.signal } : {}),
-        onProgress: (bytesRead, totalBytes) => {
-          if (totalBytes > 0) {
-            options.onPhase?.('hashing', Math.min(0.99, bytesRead / totalBytes));
-          }
-        },
-      });
-      if (options.signal?.aborted) throw abortError();
-      staged = {
-        sha256: fingerprint.sha256,
-        sizeBytes: fingerprint.sizeBytes,
-        stagingUri,
-      };
-    }
-    if (staged.sizeBytes <= 0) throw new Error('That audio file is empty.');
+    const result = await copyAndHashNative(pickedUri, stagingUri, {
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...copyProgressReporter(options.signal, options.onPhase),
+    });
+    if (options.signal?.aborted) throw abortError();
+    if (result.sizeBytes <= 0) throw new Error('That audio file is empty.');
     if (!(await fileExists(stagingUri))) {
       throw new Error('Imported staging file is missing');
     }
+    const stagedSize = await statFileSize(stagingUri);
+    if (stagedSize !== result.sizeBytes) {
+      throw new Error(
+        `Import copy was incomplete (${stagedSize} of ${result.sizeBytes} bytes)`,
+      );
+    }
     options.onPhase?.('copying', 1);
     retainActive = options.retainActive === true;
-    return staged;
+    return {
+      sha256: result.sha256,
+      sizeBytes: result.sizeBytes,
+      stagingUri,
+    };
   } catch (error) {
     await deleteLocalFile(stagingUri);
     if (options.signal?.aborted || isAbortError(error)) throw abortError();
@@ -723,9 +591,10 @@ export async function stageImportedAudioWithHash(
 }
 
 /**
- * Copy a picked file into a staging file beside its final fingerprint path,
- * verify the copied byte count and atomically move it into place. The staging
- * suffix ensures a cancelled/interrupted copy never looks like a library file.
+ * Copy a picked file into a staging file beside its final fingerprint path
+ * through the native single-pass module, verify the copied byte count and
+ * atomically move it into place. The staging suffix ensures a
+ * cancelled/interrupted copy never looks like a library file.
  */
 export async function stageImportedAudio(
   pickedUri: string,
@@ -740,31 +609,23 @@ export async function stageImportedAudio(
   try {
     await deleteLocalFile(staging);
     options.onPhase?.('copying', 0);
-    const stagingFile = new File(staging);
-    const canStream =
-      typeof stagingFile.create === 'function' && typeof stagingFile.open === 'function';
-    if (canStream) {
-      let copied = false;
-      try {
-        copied = await copyStreamingNative(pickedUri, stagingFile, expectedSizeBytes, options);
-      } catch (error) {
-        if (options.signal?.aborted || isAbortError(error)) throw abortError();
-        throw error;
-      }
-      if (!copied) {
-        // The source handle could not be opened/read (for example an
-        // unseekable provider). Legacy copyAsync uses a single native stream
-        // copy and avoids the positioned Base64 read loop's O(n²) skipping.
-        await deleteLocalFile(staging);
-        await FileSystem.copyAsync({ from: pickedUri, to: staging });
-      }
-    } else {
-      // Compatibility fallback for older/mocked filesystems without the new
-      // File handle API. Progress has no per-chunk signal in this path.
-      await FileSystem.copyAsync({ from: pickedUri, to: staging });
-    }
+    const result = await copyAndHashNative(pickedUri, staging, {
+      ...(options.signal ? { signal: options.signal } : {}),
+      onProgress: (bytesCopied, totalBytes) => {
+        if (options.signal?.aborted) return;
+        const total = expectedSizeBytes > 0 ? expectedSizeBytes : totalBytes;
+        if (total > 0) {
+          options.onPhase?.('copying', Math.min(0.99, bytesCopied / total));
+        }
+      },
+    });
     if (options.signal?.aborted) throw abortError();
     const copiedSize = await statFileSize(staging);
+    if (copiedSize !== result.sizeBytes) {
+      throw new Error(
+        `Import copy was incomplete (${copiedSize} of ${result.sizeBytes} bytes)`,
+      );
+    }
     if (expectedSizeBytes > 0 && copiedSize !== expectedSizeBytes) {
       throw new Error(
         `Import copy was incomplete (${copiedSize} of ${expectedSizeBytes} bytes)`,
@@ -774,6 +635,7 @@ export async function stageImportedAudio(
     options.onPhase?.('copying', 1);
   } catch (error) {
     await deleteLocalFile(staging);
+    if (options.signal?.aborted || isAbortError(error)) throw abortError();
     throw error;
   } finally {
     activeImportStagingUris.delete(staging);
@@ -813,19 +675,23 @@ export async function importAudioToLibrary(
   pickedUri: string,
   originalName?: string,
 ): Promise<ImportedAudio> {
-  const fingerprint = await fingerprintFile(pickedUri);
-  if (fingerprint.sizeBytes <= 0) throw new Error('That audio file is empty.');
-  const metadata = importMetadataFor(
-    fingerprint.sha256,
-    pickedUri,
-    fingerprint.sizeBytes,
-    originalName,
-  );
-  const info = await FileSystem.getInfoAsync(metadata.uri);
-  if (!info.exists) {
-    await stageImportedAudio(pickedUri, metadata.uri, fingerprint.sizeBytes);
+  const staged = await stageImportedAudioWithHash(pickedUri, { retainActive: true });
+  try {
+    const metadata = importMetadataFor(
+      staged.sha256,
+      pickedUri,
+      staged.sizeBytes,
+      originalName,
+    );
+    const info = await FileSystem.getInfoAsync(metadata.uri);
+    if (!info.exists) {
+      await replaceLocalFileSafely(staged.stagingUri, metadata.uri);
+    }
+    return metadata;
+  } finally {
+    await deleteLocalFile(staged.stagingUri).catch(() => undefined);
+    releaseImportStagingLease(staged.stagingUri);
   }
-  return metadata;
 }
 
 export interface DownloadProgress {
@@ -850,9 +716,64 @@ function readableFileSize(file: File): number {
   }
 }
 
+const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/i;
+
+type NativeDigestTask = () => Promise<unknown>;
+
+/**
+ * Return the native `File.digest('SHA-256')` call when the installed
+ * expo-file-system build exposes it. Android computes this on a background
+ * dispatcher (MessageDigest over 64 KiB chunks) and iOS uses CryptoKit, so it
+ * avoids JS SHA-256 work and avoids shipping audio bytes over the bridge.
+ */
+function getNativeDigest(file: File): NativeDigestTask | null {
+  try {
+    const digest = (file as unknown as { digest?: unknown }).digest;
+    if (typeof digest !== 'function') return null;
+    return () => Promise.resolve(digest.call(file, 'SHA-256') as Promise<unknown>);
+  } catch {
+    return null;
+  }
+}
+
+function normalizeDigest(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return SHA256_HEX_PATTERN.test(trimmed) ? trimmed.toLowerCase() : null;
+}
+
+/** Reject promptly when cancelled even if a native promise cannot be cancelled. */
+function raceAbort<T>(task: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return task;
+  if (signal.aborted) return Promise.reject(abortError());
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      reject(abortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    task.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 async function hashExistingFile(
   uri: string,
-  hash: ReturnType<typeof sha256.create>,
+  hash: { update(chunk: Uint8Array): void },
   expectedSizeBytes: number,
   signal?: AbortSignal,
   metrics?: TransferMetrics | null,
@@ -928,7 +849,7 @@ async function hashExistingFile(
 }
 
 interface HashingDownloadSink extends DownloadSink {
-  digest(): string;
+  digest(): Promise<string>;
 }
 
 async function openExpoDownloadSink(
@@ -943,16 +864,19 @@ async function openExpoDownloadSink(
     file.create({ intermediates: true, overwrite: true });
   }
   let currentSize = readableFileSize(file);
-  let hash = sha256.create();
-  // A resumed `.part` already contains bytes from an earlier attempt. Hash
-  // them once, then continue hashing incoming chunks as they are persisted so
-  // verification never needs to re-read the completed file.
+  const nativeDigest = getNativeDigest(file);
+  // Native digest mode hashes the finished `.part` once in native code after
+  // the transfer, so it neither re-reads/hashes a resumed prefix on open nor
+  // pays JS SHA-256 per chunk. Without native digest support we keep the
+  // incremental JS hash, including any resumed prefix, and never need a
+  // post-download verification read.
+  let hash: ReturnType<typeof sha256.create> | null = nativeDigest ? null : sha256.create();
   if (expectedBytes > 0 && currentSize > expectedBytes) {
     // Discard an oversized stale partial before hashing anything; the
     // downloader must restart from byte zero for this representation.
     file.create({ intermediates: true, overwrite: true });
     currentSize = 0;
-  } else if (currentSize > 0) {
+  } else if (currentSize > 0 && hash) {
     try {
       currentSize = await hashExistingFile(uri, hash, currentSize, signal, metrics);
     } catch (error) {
@@ -985,10 +909,13 @@ async function openExpoDownloadSink(
       await metrics.measure('guestSinkWrite', bytes.byteLength, () =>
         handle.writeBytes(bytes as Uint8Array<ArrayBuffer>),
       );
-      metrics.measureSync('guestSha256', bytes.byteLength, () => hash.update(bytes));
+      if (hash) {
+        const activeHash = hash;
+        metrics.measureSync('guestSha256', bytes.byteLength, () => activeHash.update(bytes));
+      }
     } else {
       await handle.writeBytes(bytes as Uint8Array<ArrayBuffer>);
-      hash.update(bytes);
+      hash?.update(bytes);
     }
     currentSize += bytes.byteLength;
   };
@@ -1036,7 +963,7 @@ async function openExpoDownloadSink(
       closeHandle();
       file.create({ overwrite: true, intermediates: true });
       handle = file.open(FileMode.Append);
-      hash = sha256.create();
+      hash = nativeDigest ? null : sha256.create();
       currentSize = 0;
     },
     async close() {
@@ -1048,8 +975,30 @@ async function openExpoDownloadSink(
         closeHandle();
       }
     },
-    digest() {
-      return hash.hex();
+    async digest() {
+      if (hash) return hash.hex();
+      if (nativeDigest) {
+        const started = metrics?.now();
+        try {
+          const raw = await raceAbort(nativeDigest(), signal);
+          const digest = normalizeDigest(raw);
+          if (digest) {
+            if (metrics && started !== undefined) {
+              metrics.record('guestSha256Native', metrics.now() - started, currentSize);
+            }
+            return digest;
+          }
+        } catch (error) {
+          if (signal?.aborted || isAbortError(error)) throw abortError();
+          // Unsupported algorithm or platform failure: fall through to the JS
+          // streaming hash so a download never fails only because native digest
+          // was unavailable.
+        }
+      }
+      if (signal?.aborted) throw abortError();
+      const fallbackHash = sha256.create();
+      await hashExistingFile(uri, fallbackHash, currentSize, signal, metrics);
+      return fallbackHash.hex();
     },
   };
 }
@@ -1148,8 +1097,16 @@ export async function downloadTrackFile(
     },
   });
   if (signal?.aborted) throw abortedDownloadError();
-  const digest = active.sink?.digest();
-  if (!digest) throw new Error('Download did not produce a checksum');
+  const sink = active.sink;
+  if (!sink) throw new Error('Download did not produce a checksum');
+  let digest: string;
+  try {
+    digest = await sink.digest();
+  } catch (error) {
+    if (signal?.aborted || isAbortError(error)) throw abortedDownloadError();
+    throw error;
+  }
+  if (signal?.aborted) throw abortedDownloadError();
   return { uri: partUri, ...result, sha256: digest };
 }
 
@@ -1191,7 +1148,24 @@ export async function verifyTrackFile(
     if (!info.exists || info.isDirectory) return false;
     const actualSize = 'size' in info && typeof info.size === 'number' ? info.size : -1;
     if (actualSize < 0 || actualSize !== expectedSizeBytes) return false;
-    const digest = await sha256File(uri, { knownSize: actualSize, ...(signal ? { signal } : {}) });
+    let digest: string | null = null;
+    try {
+      const file = new File(uri);
+      const nativeDigest = getNativeDigest(file);
+      if (nativeDigest) {
+        const raw = await raceAbort(nativeDigest(), signal);
+        digest = normalizeDigest(raw);
+      }
+    } catch (error) {
+      if (signal?.aborted || isAbortError(error)) return false;
+      // Fall back to handle/legacy hashing below.
+    }
+    if (!digest) {
+      digest = await sha256File(uri, {
+        knownSize: actualSize,
+        ...(signal ? { signal } : {}),
+      });
+    }
     return digest.toLowerCase() === expectedSha256.toLowerCase();
   } catch {
     return false;

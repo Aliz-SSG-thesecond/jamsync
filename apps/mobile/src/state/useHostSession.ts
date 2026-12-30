@@ -61,6 +61,21 @@ export interface HostSessionEngine {
 
 const SUGGEST_REFRESH_MS = 200;
 
+function initialUpcomingTracks(
+  initialTrack: StoredTrack,
+  initialQueue: StoredTrack[] | undefined,
+): StoredTrack[] {
+  const source = initialQueue && initialQueue.length > 0 ? initialQueue : [];
+  const seen = new Set<string>([initialTrack.id]);
+  const upcoming: StoredTrack[] = [];
+  for (const item of source) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    upcoming.push(item);
+  }
+  return upcoming;
+}
+
 /**
  * Owns the host's HTTP/WS server, mDNS advertisement and native audio player.
  * All timing flows through HostPlayback's anchor so every state broadcast is
@@ -68,10 +83,13 @@ const SUGGEST_REFRESH_MS = 200;
  */
 export function useHostSession({
   initialTrack,
+  initialQueue,
   hostName,
   library,
 }: {
   initialTrack: StoredTrack;
+  /** Ordered session queue including the initial track; later entries autoplay next. */
+  initialQueue?: StoredTrack[];
   hostName: string;
   library: StoredTrack[];
 }): HostSessionEngine {
@@ -82,6 +100,10 @@ export function useHostSession({
   const currentTrackRef = useRef<StoredTrack | null>(initialTrack);
   const libraryRef = useRef<StoredTrack[]>(library);
   const hostNameRef = useRef(hostName);
+  const [initialUpcoming] = useState<StoredTrack[]>(() =>
+    initialUpcomingTracks(initialTrack, initialQueue),
+  );
+  const initialUpcomingRef = useRef<StoredTrack[]>(initialUpcoming);
   const [sessionId] = useState(() => makeId('s'));
   const [token] = useState(() => Crypto.randomUUID().replaceAll('-', '').slice(0, 12));
   const [startedAt] = useState(() => Date.now());
@@ -106,7 +128,7 @@ export function useHostSession({
   const [ip, setIp] = useState<string | null>(null);
   const [port, setPort] = useState<number | null>(null);
   const [guests, setGuests] = useState<Guest[]>([]);
-  const [queue, setQueue] = useState<StoredTrack[]>([]);
+  const [queue, setQueue] = useState<StoredTrack[]>(initialUpcoming);
   const [currentTrack, setCurrentTrack] = useState<StoredTrack | null>(initialTrack);
   const [view, setView] = useState<HostViewState>({
     positionMs: 0,
@@ -285,10 +307,16 @@ export function useHostSession({
         if (mountedRef.current) setPort(boundPort);
         await refreshIp();
 
-        // Load the initial track before advertising so a fast joiner gets a track.
+        // Load the initial track and the ordered selection queue before
+        // advertising so a fast joiner gets the same track and upcoming order.
         const pub = toPublicTrack(initial);
-        playbackRef.current.load(pub, { autoplay: false });
+        const upcoming = initialUpcomingRef.current;
+        playbackRef.current.load(pub, {
+          autoplay: false,
+          queue: upcoming.map(toPublicTrack),
+        });
         currentTrackRef.current = initial;
+        if (mountedRef.current) setQueue(upcoming);
         setCurrentTrack(initial);
         try {
           player.replace({ uri: initial.uri });

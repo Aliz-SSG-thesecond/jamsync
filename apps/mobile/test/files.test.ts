@@ -23,10 +23,19 @@ vi.mock('expo-file-system/legacy', async () => {
   return helper.expoFileSystemLegacyModule;
 });
 
+vi.mock('expo', async () => {
+  const helper = await import('./helpers/fakeExpoFileSystem');
+  return {
+    requireOptionalNativeModule: (name: string) =>
+      helper.expoModule.requireOptionalNativeModule(name),
+  };
+});
+
 import {
   cleanupOrphanImportStagingFiles,
   downloadTrackFile,
   fingerprintFile,
+  importAudioToLibrary,
   promoteDownloadedFile,
   promoteImportedAudio,
   reconcileLibraryStorage,
@@ -291,7 +300,7 @@ describe('fingerprinting and file measurement', () => {
     expect(fakeFs.openHandles).toBe(0);
   });
 
-  it('verifies an existing local file using native hashing', async () => {
+  it('verifies an existing local file using native digest and falls back to handles', async () => {
     const uri = 'file:///doc/track.mp3';
     const data = bytes(400_000);
     fakeFs.putFile(uri, data);
@@ -299,13 +308,32 @@ describe('fingerprinting and file measurement', () => {
     expect(await verifyTrackFile(uri, data.byteLength, sha256(data))).toBe(true);
     expect(await verifyTrackFile(uri, data.byteLength, '0'.repeat(64))).toBe(false);
     expect(await verifyTrackFile(uri, data.byteLength - 1, sha256(data))).toBe(false);
+    expect(fakeFs.counters.nativeDigestCalls).toBe(2);
+    expect(fakeFs.counters.nativeDigestBytes).toBe(data.byteLength * 2);
+    expect(fakeFs.counters.nativeReadBytes).toBe(0);
     expect(fakeFs.counters.legacyReadCalls).toBe(0);
+    expect(fakeFs.openHandles).toBe(0);
+
+    // A native digest failure falls back to the sequential JS hash path.
+    fakeFs.config.failNativeDigest = true;
+    expect(await verifyTrackFile(uri, data.byteLength, sha256(data))).toBe(true);
+    expect(fakeFs.counters.nativeDigestCalls).toBe(3);
+    expect(fakeFs.counters.nativeReadBytes).toBe(data.byteLength);
+    expect(fakeFs.counters.legacyReadCalls).toBe(0);
+    expect(fakeFs.openHandles).toBe(0);
+
+    // Older platforms without File.digest use the handle reader directly.
+    fakeFs.config.nativeDigestAvailable = false;
+    fakeFs.config.failNativeDigest = false;
+    expect(await verifyTrackFile(uri, data.byteLength, sha256(data))).toBe(true);
+    expect(fakeFs.counters.nativeDigestCalls).toBe(3);
+    expect(fakeFs.counters.nativeReadBytes).toBe(data.byteLength * 2);
     expect(fakeFs.openHandles).toBe(0);
   });
 });
 
 describe('single-pass import staging', () => {
-  it('reads the source once, hashes chunks and copies them into a staging file', async () => {
+  it('reads a file URI once in native code and copies it into a staging file', async () => {
     const source = 'file:///cache/picked/single-pass.mp3';
     const data = bytes(CHUNK + 500_000, 13);
     fakeFs.putFile(source, data);
@@ -319,11 +347,16 @@ describe('single-pass import staging', () => {
     expect(staged.sizeBytes).toBe(data.byteLength);
     expect(staged.stagingUri.endsWith('.importing')).toBe(true);
     expectBytes(fakeFs.getFile(staged.stagingUri), data);
-    expect(fakeFs.counters.nativeReadBytes).toBe(data.byteLength);
-    expect(fakeFs.counters.nativeWriteBytes).toBe(data.byteLength);
+    expect(fakeFs.counters.nativeImportCalls).toBe(1);
+    expect(fakeFs.counters.nativeImportBytes).toBe(data.byteLength);
+    // Audio bytes stay inside the native module; the JS-bridge file handles
+    // and legacy copy/read paths are not used for import staging.
+    expect(fakeFs.counters.nativeReadBytes).toBe(0);
+    expect(fakeFs.counters.nativeWriteBytes).toBe(0);
     expect(fakeFs.counters.legacyCopyCalls).toBe(0);
     expect(fakeFs.counters.legacyReadCalls).toBe(0);
     expect(fakeFs.openHandles).toBe(0);
+    expect(fakeFs.nativeImportListenerCount).toBe(0);
     expect(progress[0]).toEqual(['copying', 0]);
     expect(
       progress.some(([phase, ratio]) => phase === 'copying' && ratio > 0 && ratio < 1),
@@ -337,20 +370,57 @@ describe('single-pass import staging', () => {
     expect(fakeFs.counters.legacyMoveCalls).toBe(0);
   });
 
-  it('falls back to copyAsync then hashes the staging copy for unreadable content handles', async () => {
-    const source = 'content://com.example.provider/document/import';
-    const data = bytes(1_200_000, 37);
-    fakeFs.putFile(source, data);
-    fakeFs.config.contentHandleEmpty = true;
+  it('imports content:// and SAF document URIs in a single native pass without a size hint', async () => {
+    const uris = [
+      'content://com.example.provider/document/import',
+      'content://com.android.externalstorage.documents/document/primary%3AMusic%2Fsong.mp3',
+    ];
+    for (const source of uris) {
+      fakeFs.reset();
+      const data = bytes(1_200_000, 37);
+      fakeFs.putFile(source, data);
+      fakeFs.config.contentHandleEmpty = true;
+      fakeFs.config.nativeImportUnknownSize = true;
 
-    const staged = await stageImportedAudioWithHash(source);
+      const staged = await stageImportedAudioWithHash(source);
+
+      expect(staged.sha256).toBe(sha256(data));
+      expect(staged.sizeBytes).toBe(data.byteLength);
+      expectBytes(fakeFs.getFile(staged.stagingUri), data);
+      expect(fakeFs.counters.nativeImportCalls).toBe(1);
+      expect(fakeFs.counters.nativeImportBytes).toBe(data.byteLength);
+      expect(fakeFs.counters.legacyCopyCalls).toBe(0);
+      expect(fakeFs.counters.legacyReadCalls).toBe(0);
+      expect(fakeFs.counters.nativeReadBytes).toBe(0);
+      expect(fakeFs.counters.nativeWriteBytes).toBe(0);
+      expect(fakeFs.openHandles).toBe(0);
+      expect(fakeFs.nativeImportListenerCount).toBe(0);
+    }
+  });
+
+  it('hashes large multi-chunk audio consistently', async () => {
+    const source = 'file:///cache/picked/large.mp3';
+    const data = bytes(3 * CHUNK + 123_457, 19);
+    fakeFs.putFile(source, data);
+    const detections: number[] = [];
+
+    const staged = await stageImportedAudioWithHash(source, {
+      onPhase: (phase, ratio) => {
+        if (phase === 'copying') detections.push(ratio);
+      },
+    });
 
     expect(staged.sha256).toBe(sha256(data));
     expect(staged.sizeBytes).toBe(data.byteLength);
+    expect(staged.sha256).toBe(createHash('sha256').update(data).digest('hex'));
     expectBytes(fakeFs.getFile(staged.stagingUri), data);
-    expect(fakeFs.counters.legacyCopyCalls).toBe(1);
-    expect(fakeFs.counters.legacyReadCalls).toBe(0);
-    expect(fakeFs.counters.nativeReadBytes).toBe(data.byteLength);
+    expect(fakeFs.counters.nativeImportCalls).toBe(1);
+    expect(fakeFs.counters.nativeImportReadCalls).toBeGreaterThan(1);
+    expect(fakeFs.counters.nativeImportBytes).toBe(data.byteLength);
+    expect(fakeFs.counters.nativeImportProgressEvents).toBeGreaterThan(1);
+    expect(detections).toEqual([...detections].sort((a, b) => a - b));
+    expect(detections[detections.length - 1]).toBe(1);
+    expect(fakeFs.counters.nativeReadBytes).toBe(0);
     expect(fakeFs.counters.nativeWriteBytes).toBe(0);
     expect(fakeFs.openHandles).toBe(0);
   });
@@ -361,18 +431,21 @@ describe('single-pass import staging', () => {
 
     await expect(stageImportedAudioWithHash(source)).rejects.toThrow(/empty/i);
 
+    expect(fakeFs.counters.nativeImportCalls).toBe(1);
+    expect(fakeFs.counters.legacyCopyCalls).toBe(0);
     expect(fakeFs.fileUris().some((uri) => uri.endsWith('.importing'))).toBe(false);
     expect(fakeFs.openHandles).toBe(0);
+    expect(fakeFs.nativeImportListenerCount).toBe(0);
   });
 
-  it('deletes staging and propagates cancellation during the single pass', async () => {
+  it('deletes staging and cancels the native copy when aborted mid-pass', async () => {
     const source = 'file:///cache/picked/cancel-single.mp3';
     const data = bytes(CHUNK + 100_000, 71);
     fakeFs.putFile(source, data);
     const controller = new AbortController();
-    let writes = 0;
-    fakeFs.config.onNativeWrite = () => {
-      writes += 1;
+    let chunks = 0;
+    fakeFs.config.onNativeImportChunk = () => {
+      chunks += 1;
       controller.abort();
     };
 
@@ -380,26 +453,92 @@ describe('single-pass import staging', () => {
       stageImportedAudioWithHash(source, { signal: controller.signal }),
     ).rejects.toMatchObject({ name: 'AbortError' });
 
-    expect(writes).toBe(1);
+    expect(chunks).toBe(1);
+    expect(fakeFs.counters.nativeImportCancelCalls).toBeGreaterThan(0);
     expect(fakeFs.fileUris().some((uri) => uri.endsWith('.importing'))).toBe(false);
     expect(fakeFs.openHandles).toBe(0);
+    expect(fakeFs.nativeImportListenerCount).toBe(0);
   });
 
-  it('removes staging and propagates a partially failed native write', async () => {
+  it('removes partial staging and reports a native write failure', async () => {
     const source = 'file:///cache/picked/write-fail.mp3';
     const data = bytes(300_000, 73);
     fakeFs.putFile(source, data);
-    fakeFs.config.failNativeWriteAfterBytes = 100_000;
+    fakeFs.config.nativeImportWriteError = new Error('Disk full');
+    fakeFs.config.nativeImportWriteErrorAfterBytes = 100_000;
 
-    await expect(stageImportedAudioWithHash(source)).rejects.toThrow(/failed partway/i);
+    await expect(stageImportedAudioWithHash(source)).rejects.toThrow(/write|disk full/i);
 
+    expect(fakeFs.counters.nativeImportBytes).toBe(100_000);
+    expect(fakeFs.fileUris().some((uri) => uri.endsWith('.importing'))).toBe(false);
+    expect(fakeFs.openHandles).toBe(0);
+    expect(fakeFs.nativeImportListenerCount).toBe(0);
+  });
+
+  it('removes partial staging and reports a native read failure', async () => {
+    const source = 'content://com.example.provider/document/interrupted';
+    const data = bytes(CHUNK + 400_000, 79);
+    fakeFs.putFile(source, data);
+    fakeFs.config.nativeImportReadError = new Error('Provider I/O error');
+    fakeFs.config.nativeImportReadErrorAfterBytes = 300_000;
+
+    await expect(stageImportedAudioWithHash(source)).rejects.toThrow(/read|provider i\/o error/i);
+
+    expect(fakeFs.fileUris().some((uri) => uri.endsWith('.importing'))).toBe(false);
+    expect(fakeFs.openHandles).toBe(0);
+    expect(fakeFs.nativeImportListenerCount).toBe(0);
+  });
+
+  it('reports unsupported providers without falling back to copyAsync', async () => {
+    const source = 'assets://songs/unsupported.mp3';
+    fakeFs.putFile(source, bytes(1000));
+
+    await expect(stageImportedAudioWithHash(source)).rejects.toThrow(/unsupported/i);
+
+    expect(fakeFs.counters.nativeImportCalls).toBe(1);
+    expect(fakeFs.counters.legacyCopyCalls).toBe(0);
+    expect(fakeFs.counters.legacyReadCalls).toBe(0);
+    expect(fakeFs.fileUris().some((uri) => uri.endsWith('.importing'))).toBe(false);
+    expect(fakeFs.nativeImportListenerCount).toBe(0);
+  });
+
+  it('reports a meaningful error when the native module is unavailable', async () => {
+    const source = 'file:///cache/picked/no-native.mp3';
+    fakeFs.putFile(source, bytes(1000));
+    fakeFs.config.nativeImportModuleAvailable = false;
+
+    await expect(stageImportedAudioWithHash(source)).rejects.toThrow(
+      /native audio import is unavailable|JamSyncFiles/i,
+    );
+
+    expect(fakeFs.counters.nativeImportCalls).toBe(0);
+    expect(fakeFs.counters.legacyCopyCalls).toBe(0);
+    expect(fakeFs.counters.legacyReadCalls).toBe(0);
+    expect(fakeFs.fileUris().some((uri) => uri.endsWith('.importing'))).toBe(false);
+  });
+
+  it('importAudioToLibrary promotes the single-pass staging file without rehashing', async () => {
+    const source = 'file:///cache/picked/oneshot.mp3';
+    const data = bytes(300_000, 29);
+    fakeFs.putFile(source, data);
+
+    const imported = await importAudioToLibrary(source, 'Artist - Oneshot.mp3');
+
+    expect(imported.sha256).toBe(sha256(data));
+    expect(imported.sizeBytes).toBe(data.byteLength);
+    expect(imported.title).toBe('Oneshot');
+    expectBytes(fakeFs.getFile(imported.uri), data);
+    expect(fakeFs.counters.nativeImportCalls).toBe(1);
+    expect(fakeFs.counters.nativeImportBytes).toBe(data.byteLength);
+    expect(fakeFs.counters.nativeReadBytes).toBe(0);
+    expect(fakeFs.counters.legacyCopyCalls).toBe(0);
     expect(fakeFs.fileUris().some((uri) => uri.endsWith('.importing'))).toBe(false);
     expect(fakeFs.openHandles).toBe(0);
   });
 });
 
 describe('streaming import copy', () => {
-  it('copies through native handles, verifies the size and atomically promotes', async () => {
+  it('copies through the native single pass, verifies the size and atomically promotes', async () => {
     const source = 'file:///cache/picked.mp3';
     const destination = `${tracksDirectory}copy-test.mp3`;
     const data = bytes(CHUNK + 500_000);
@@ -412,11 +551,14 @@ describe('streaming import copy', () => {
 
     expectBytes(fakeFs.getFile(destination), data);
     expect(fakeFs.getFile(`${destination}.importing`)).toBeNull();
-    expect(fakeFs.counters.nativeReadBytes).toBe(data.byteLength);
-    expect(fakeFs.counters.nativeWriteBytes).toBe(data.byteLength);
+    expect(fakeFs.counters.nativeImportCalls).toBe(1);
+    expect(fakeFs.counters.nativeImportBytes).toBe(data.byteLength);
+    expect(fakeFs.counters.nativeReadBytes).toBe(0);
+    expect(fakeFs.counters.nativeWriteBytes).toBe(0);
     expect(fakeFs.counters.legacyCopyCalls).toBe(0);
     expect(fakeFs.counters.legacyReadCalls).toBe(0);
     expect(fakeFs.openHandles).toBe(0);
+    expect(fakeFs.nativeImportListenerCount).toBe(0);
     expect(progress[0]).toEqual(['copying', 0]);
     expect(progress[progress.length - 1]).toEqual(['copying', 1]);
     expect(progress.some(([phase, ratio]) => phase === 'copying' && ratio < 1 && ratio > 0)).toBe(
@@ -424,33 +566,38 @@ describe('streaming import copy', () => {
     );
   });
 
-  it('falls back to the native legacy copy for content URIs without handles', async () => {
+  it('copies content URI sources in the native single pass without copyAsync', async () => {
     const source = 'content://com.example.provider/document/song';
     const destination = `${tracksDirectory}content-copy.mp3`;
     const data = bytes(1_300_000, 41);
     fakeFs.putFile(source, data);
     fakeFs.config.contentHandleEmpty = true;
+    fakeFs.config.nativeImportUnknownSize = true;
 
     await stageImportedAudio(source, destination, data.byteLength);
 
     expectBytes(fakeFs.getFile(destination), data);
     expect(fakeFs.getFile(`${destination}.importing`)).toBeNull();
-    expect(fakeFs.counters.legacyCopyCalls).toBe(1);
+    expect(fakeFs.counters.nativeImportCalls).toBe(1);
+    expect(fakeFs.counters.nativeImportBytes).toBe(data.byteLength);
+    expect(fakeFs.counters.legacyCopyCalls).toBe(0);
     expect(fakeFs.counters.legacyReadCalls).toBe(0);
     expect(fakeFs.counters.legacyReadBytes).toBe(0);
+    expect(fakeFs.counters.nativeReadBytes).toBe(0);
+    expect(fakeFs.counters.nativeWriteBytes).toBe(0);
     expect(fakeFs.openHandles).toBe(0);
   });
 
-  it('deletes the staging file and propagates cancellation', async () => {
+  it('deletes the staging file and cancels the native copy on abort', async () => {
     const source = 'file:///cache/cancel.mp3';
     const destination = `${tracksDirectory}cancel-test.mp3`;
     const data = bytes(CHUNK + 20_000);
     fakeFs.putFile(source, data);
     const controller = new AbortController();
-    let writes = 0;
-    fakeFs.config.onNativeWrite = () => {
-      writes += 1;
-      if (writes === 1) controller.abort();
+    let chunks = 0;
+    fakeFs.config.onNativeImportChunk = () => {
+      chunks += 1;
+      if (chunks === 1) controller.abort();
     };
 
     await expect(
@@ -460,10 +607,32 @@ describe('streaming import copy', () => {
       }),
     ).rejects.toMatchObject({ name: 'AbortError' });
 
-    expect(writes).toBe(1);
+    expect(chunks).toBe(1);
+    expect(fakeFs.counters.nativeImportCancelCalls).toBeGreaterThan(0);
     expect(fakeFs.getFile(destination)).toBeNull();
     expect(fakeFs.getFile(`${destination}.importing`)).toBeNull();
     expect(fakeFs.openHandles).toBe(0);
+    expect(fakeFs.nativeImportListenerCount).toBe(0);
+  });
+
+  it('cleans staging and preserves the destination when a native write fails', async () => {
+    const source = 'file:///cache/write-fail-copy.mp3';
+    const destination = `${tracksDirectory}write-fail-copy.mp3`;
+    const data = bytes(CHUNK + 20_000);
+    const existing = bytes(64, 3);
+    fakeFs.putFile(source, data);
+    fakeFs.putFile(destination, existing);
+    fakeFs.config.nativeImportWriteError = new Error('Storage full');
+    fakeFs.config.nativeImportWriteErrorAfterBytes = 80_000;
+
+    await expect(stageImportedAudio(source, destination, data.byteLength)).rejects.toThrow(
+      /write|storage full/i,
+    );
+
+    expectBytes(fakeFs.getFile(destination), existing);
+    expect(fakeFs.getFile(`${destination}.importing`)).toBeNull();
+    expect(fakeFs.openHandles).toBe(0);
+    expect(fakeFs.nativeImportListenerCount).toBe(0);
   });
 
   it('fails and cleans staging when a native copy ends before the expected size', async () => {
@@ -621,6 +790,9 @@ describe('streaming download sink', () => {
     expectBytes(fakeFs.getFile(partUri), data);
     expect(fakeFs.counters.nativeWriteBytes).toBe(data.byteLength);
     expect(fakeFs.counters.nativeWriteCalls).toBe(2);
+    expect(fakeFs.counters.nativeDigestCalls).toBe(1);
+    expect(fakeFs.counters.nativeDigestBytes).toBe(data.byteLength);
+    expect(fakeFs.counters.nativeReadBytes).toBe(0);
     expect(fakeFs.counters.legacyReadCalls).toBe(0);
     expect(fakeFs.openHandles).toBe(0);
     expect(progress[progress.length - 1]).toMatchObject({
@@ -643,7 +815,7 @@ describe('streaming download sink', () => {
     expect(fakeFs.openHandles).toBe(0);
   });
 
-  it('hashes the resumed prefix once and includes it in the final digest', async () => {
+  it('resumes with Range and verifies the whole file with one native digest', async () => {
     const partUri = `${tracksDirectory}download-resume.mp3.part`;
     const data = bytes(400_000, 23);
     const half = 200_000;
@@ -671,7 +843,9 @@ describe('streaming download sink', () => {
     expect(ranges).toEqual([`bytes=${half}-`]);
     expect(result.sha256).toBe(sha256(data));
     expectBytes(fakeFs.getFile(partUri), data);
-    expect(fakeFs.counters.nativeReadBytes).toBe(half);
+    expect(fakeFs.counters.nativeReadBytes).toBe(0);
+    expect(fakeFs.counters.nativeDigestCalls).toBe(1);
+    expect(fakeFs.counters.nativeDigestBytes).toBe(data.byteLength);
     expect(fakeFs.counters.legacyReadCalls).toBe(0);
     expect(fakeFs.counters.nativeWriteBytes).toBe(data.byteLength - half);
     expect(fakeFs.openHandles).toBe(0);
@@ -680,6 +854,109 @@ describe('streaming download sink', () => {
       ratio: 1,
       resumedFrom: half,
     });
+  });
+
+  it('reuses a complete partial without fetching and verifies it with native digest', async () => {
+    const partUri = `${tracksDirectory}download-complete.mp3.part`;
+    const data = bytes(300_000, 27);
+    fakeFs.putFile(partUri, data);
+    let fetchCalls = 0;
+    setFetch(() => {
+      fetchCalls += 1;
+      return streamResponse({ chunks: [] });
+    });
+
+    const result = await downloadTrackFile(
+      'http://host/track/complete',
+      partUri,
+      data.byteLength,
+    );
+
+    expect(fetchCalls).toBe(0);
+    expect(result).toMatchObject({
+      bytesWritten: data.byteLength,
+      resumedFrom: data.byteLength,
+      attempts: 1,
+      sha256: sha256(data),
+    });
+    expect(fakeFs.counters.nativeWriteCalls).toBe(0);
+    expect(fakeFs.counters.nativeDigestCalls).toBe(1);
+    expect(fakeFs.counters.nativeDigestBytes).toBe(data.byteLength);
+    expect(fakeFs.openHandles).toBe(0);
+  });
+
+  it('hashes a resumed prefix and incoming chunks in JS when native digest is unavailable', async () => {
+    fakeFs.config.nativeDigestAvailable = false;
+    const partUri = `${tracksDirectory}download-resume-js.mp3.part`;
+    const data = bytes(400_000, 29);
+    const half = 200_000;
+    fakeFs.putFile(partUri, data.subarray(0, half));
+    setFetch(() =>
+      streamResponse({
+        status: 206,
+        headers: {
+          'Content-Range': `bytes ${half}-${data.byteLength - 1}/${data.byteLength}`,
+        },
+        chunks: [data.subarray(half, 300_000), data.subarray(300_000)],
+      }),
+    );
+
+    const result = await downloadTrackFile(
+      'http://host/track/resume-js',
+      partUri,
+      data.byteLength,
+    );
+
+    expect(result.sha256).toBe(sha256(data));
+    expectBytes(fakeFs.getFile(partUri), data);
+    expect(fakeFs.counters.nativeDigestCalls).toBe(0);
+    expect(fakeFs.counters.nativeReadBytes).toBe(half);
+    expect(fakeFs.counters.legacyReadCalls).toBe(0);
+    expect(fakeFs.counters.nativeWriteBytes).toBe(data.byteLength - half);
+    expect(fakeFs.openHandles).toBe(0);
+  });
+
+  it('falls back to a JS streaming hash when native digest fails or returns junk', async () => {
+    const partUri = `${tracksDirectory}download-digest-fallback.mp3.part`;
+    const data = bytes(700_000, 31);
+    setFetch(() => streamResponse({ chunks: [data.subarray(0, 300_000), data.subarray(300_000)] }));
+
+    fakeFs.config.failNativeDigest = true;
+    const failed = await downloadTrackFile('http://host/track/digest-fail', partUri, data.byteLength);
+    expect(failed.sha256).toBe(sha256(data));
+    expect(fakeFs.counters.nativeDigestCalls).toBe(1);
+    expect(fakeFs.counters.nativeReadBytes).toBe(data.byteLength);
+    expect(fakeFs.openHandles).toBe(0);
+
+    fakeFs.config.failNativeDigest = false;
+    fakeFs.config.nativeDigestOverride = 'not-a-sha256';
+    const junk = await downloadTrackFile('http://host/track/digest-junk', partUri, data.byteLength);
+    expect(junk.sha256).toBe(sha256(data));
+    expect(fakeFs.counters.nativeDigestCalls).toBe(2);
+    expect(fakeFs.counters.nativeReadBytes).toBe(data.byteLength * 2);
+    expect(fakeFs.openHandles).toBe(0);
+  });
+
+  it('cancels promptly while native digest is pending and preserves the partial file', async () => {
+    const partUri = `${tracksDirectory}download-digest-abort.mp3.part`;
+    const data = bytes(300_000, 37);
+    const controller = new AbortController();
+    setFetch(() => streamResponse({ chunks: [data] }));
+    fakeFs.config.onNativeDigest = () => controller.abort();
+
+    await expect(
+      downloadTrackFile(
+        'http://host/track/digest-abort',
+        partUri,
+        data.byteLength,
+        undefined,
+        controller.signal,
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(fakeFs.counters.nativeDigestCalls).toBe(1);
+    expectBytes(fakeFs.getFile(partUri), data);
+    expect(fakeFs.openHandles).toBe(0);
   });
 
   it('resets the hash when the host ignores Range with HTTP 200', async () => {
@@ -703,6 +980,7 @@ describe('streaming download sink', () => {
   });
 
   it('discards a partial whose prefix cannot be hashed and downloads fresh', async () => {
+    fakeFs.config.nativeDigestAvailable = false;
     const partUri = `${tracksDirectory}download-unreadable-partial.mp3.part`;
     const data = bytes(1_500_000, 97);
     fakeFs.putFile(partUri, data.subarray(0, 1_200_000));
